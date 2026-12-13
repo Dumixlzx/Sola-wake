@@ -26,4 +26,4 @@ idf.py -B build-sola -D IDF_TARGET=esp32s3 -D SDKCONFIG="$PWD/build-sola/sdkconf
 
 ## 验证
 
-串口输入 `>sola.mi.selftest` 检查协议自测，输入 `>sola.audio.status` 查看音频状态。中文板配置将 Muse WebSocket 心跳设为 15 秒。过夜测试时分别记录 Wi-Fi 断开、Muse 会话断开与恢复时间。若握手返回 HTTP 502，心跳尚未生效。
+串口输入 `>sola.mi.selftest` 检查协议自测，输入 `>sola.audio.status` 查看音频状态。实时心率采集期间样本会自动追加写入 microSD 卡 `/sola_sd/HR/YYYYMMDD.CSV`（北京时间 UTC+8，未授时写入 `UNSYNC.CSV`），可用 `>sola.hr.status`、`>sola.hr.ls`、`>sola.hr.cat=<FILE>` 查看状态与回读。中文板配置将 Muse WebSocket 心跳设为 15 秒。过夜测试时分别记录 Wi-Fi 断开、Muse 会话断开与恢复时间。若握手返回 HTTP 502，心跳尚未生效。

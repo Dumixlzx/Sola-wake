@@ -356,7 +356,7 @@ index 89af2e9f8815641743fe947dbf6fb9e5e9b98a4c..037d644974d13356af91a47d4d10f9d5
  # Set your SDK token in build-muse-waveshare-s3-185c/sdkconfig (ignored by
  # Git), not here.
 diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
-index 8ea7608b36ffb17cf634b8cbcf74d25fceca488f..eb3e3d947150d45ccec68090412f0c420f77c3bd 100644
+index 8ea7608b36ffb17cf634b8cbcf74d25fceca488f..15434f7fa7506f6eef969db365518f3f3ac5ca7f 100644
 --- a/esp32/main/CMakeLists.txt
 +++ b/esp32/main/CMakeLists.txt
 @@ -62,6 +62,10 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
@@ -364,7 +364,7 @@ index 8ea7608b36ffb17cf634b8cbcf74d25fceca488f..eb3e3d947150d45ccec68090412f0c42
  endif()
  
 +if(CONFIG_SOLA_BLE_PROBE)
-+    list(APPEND GADGET_SRCS "sola_ble_probe.c" "sola_mi_proto.c" "sola_mi_ble.c" "sola_audio_cmd.c" "sola_sd.c")
++    list(APPEND GADGET_SRCS "sola_ble_probe.c" "sola_mi_proto.c" "sola_mi_ble.c" "sola_audio_cmd.c" "sola_sd.c" "sola_hr_log.c")
 +endif()
 +
  set(GADGET_REQUIRES
@@ -426,15 +426,16 @@ index 29c6452bb791f31af7e8334bb70ce001543e32b2..050dd8420e1d9153dced7eca99d4c56a
 +
  endmenu
 diff --git a/esp32/main/app.c b/esp32/main/app.c
-index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4af4cc3315 100644
+index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf72bdf8ff 100644
 --- a/esp32/main/app.c
 +++ b/esp32/main/app.c
-@@ -69,6 +69,12 @@
+@@ -69,6 +69,13 @@
  #if CONFIG_HOMEHUB_BLE_COMMANDS
  #include "ble_commands.h"
  #endif
 +#if CONFIG_SOLA_BLE_PROBE
 +#include "sola_mi_ble.h"
++#include "sola_hr_log.h"
 +#if CONFIG_MUSE_ENABLED
 +#include "sola_audio_cmd.h"
 +#endif
@@ -442,7 +443,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4a
  #include "ble_server.h"
  #include "resetup_gap.h"
  #include "helper_task.h"
-@@ -2102,7 +2108,7 @@ static void vm_auth_refresh_task(void *arg) {
+@@ -2102,7 +2109,7 @@ static void vm_auth_refresh_task(void *arg) {
              ESP_LOGI(TAG, "skipping VM credential refresh; another operation is active");
              finish_vm_auth_refresh_task();
              stack_monitor_record(NULL);
@@ -451,7 +452,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4a
              return;
          }
      }
-@@ -2121,7 +2127,7 @@ static void vm_auth_refresh_task(void *arg) {
+@@ -2121,7 +2128,7 @@ static void vm_auth_refresh_task(void *arg) {
      }
      finish_vm_auth_refresh_task();
      stack_monitor_record(NULL);
@@ -460,7 +461,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4a
  }
  
  static void schedule_vm_auth_refresh(void) {
-@@ -2141,7 +2147,9 @@ static void schedule_vm_auth_refresh(void) {
+@@ -2141,7 +2148,9 @@ static void schedule_vm_auth_refresh(void) {
      s_last_vm_auth_refresh_attempt_us = now;
      auth_lock_give();
  
@@ -471,7 +472,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4a
          auth_lock_take();
          s_vm_auth_refresh_pending = false;
          auth_lock_give();
-@@ -3728,6 +3736,16 @@ static cJSON *on_ws_command(
+@@ -3728,6 +3737,16 @@ static cJSON *on_ws_command(
          return ble_commands_handle(command, params, request_id, session_generation);
      }
  #endif
@@ -488,17 +489,18 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4a
  #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
      // A BLE-only gadget's VM is the phone's choice (the device session):
      // these go to the account API and the gadget's own TLS session, which
-@@ -5292,6 +5310,9 @@ void app_run(void) {
+@@ -5292,6 +5311,10 @@ void app_run(void) {
      }
      muse_boot_mark("nvs");
      owner_data_resume();   // the last owner's partitions, if a restart or power cut stopped their wipe
 +#if CONFIG_SOLA_BLE_PROBE
 +    sola_mi_ble_init();
++    sola_hr_log_init();
 +#endif
  #if CONFIG_MUSE_GADGET_BLE_AUDIO
      // A re-provisioning cut short by a power loss left the old setup aside:
      // put it back before anything reads the setup (with its clips).
-@@ -5318,6 +5339,9 @@ void app_run(void) {
+@@ -5318,6 +5341,9 @@ void app_run(void) {
      muse_boot_mark("identity");
  #if CONFIG_MUSE_ENABLED
      muse_glue_storage_ready();
@@ -533,16 +535,17 @@ index 2833927b2379e6aa15b1e730b128b222d75cda74..7f197d97d36e4f9cb7ec3932762fd1bf
          if (rc != 0 && rc != BLE_HS_ENOENT) {
              ESP_LOGE(TAG, "couldn't forget a bonded phone (rc=%d)", rc);
 diff --git a/esp32/main/muse_glue.c b/esp32/main/muse_glue.c
-index 1b75bc0246121f8f35a2372b7aa252d790c83502..459401a3c45ccf827d95fdae8c8708d8c46071c5 100644
+index 1b75bc0246121f8f35a2372b7aa252d790c83502..be419384c2aa9bc7b109ad079dea5d9f3eae8a1b 100644
 --- a/esp32/main/muse_glue.c
 +++ b/esp32/main/muse_glue.c
-@@ -49,6 +49,13 @@
+@@ -49,6 +49,14 @@
  #if CONFIG_GADGET_SDK_TOKEN_CONSOLE
  #include "sdk_token_console.h"
  #endif
 +#if CONFIG_SOLA_BLE_PROBE
 +#include "sola_ble_probe.h"
 +#include "sola_mi_ble.h"
++#include "sola_hr_log.h"
 +#if CONFIG_MUSE_ENABLED
 +#include "sola_audio_cmd.h"
 +#endif
@@ -550,7 +553,7 @@ index 1b75bc0246121f8f35a2372b7aa252d790c83502..459401a3c45ccf827d95fdae8c8708d8
  #include "session_image.h"
  #include "mg_face.h"
  #include "muse_clock.h"
-@@ -1057,6 +1064,19 @@ static bool glue_console_command(const char *line) {
+@@ -1057,6 +1065,22 @@ static bool glue_console_command(const char *line) {
      if (mg_face_console(line)) {
          return true;
      }
@@ -560,6 +563,9 @@ index 1b75bc0246121f8f35a2372b7aa252d790c83502..459401a3c45ccf827d95fdae8c8708d8
 +        return true;
 +    }
 +    if (sola_mi_ble_console(line)) {
++        return true;
++    }
++    if (sola_hr_log_console(line)) {
 +        return true;
 +    }
 +#if CONFIG_MUSE_ENABLED

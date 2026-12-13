@@ -19,6 +19,7 @@
 #include "sola_mi_proto.h"
 #include "sola_ble_probe.h"
 #include "sola_sd.h"
+#include "sola_hr_log.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1164,6 +1165,7 @@ static void handle_pb_cmd(mi_sess_t *s, const uint8_t *pb, size_t pb_len) {
                 s->last_cal = ls.calories;
                 s->last_hr_unix_ms = ums;
                 s->last_hr_uptime_ms = up;
+                (void)sola_hr_log_enqueue("mi_live", (uint16_t)ls.heart_rate, up, ums);
                 printf("@sola.hr {\"source\":\"ble_miwear_v2_8_47_notify\",\"kind\":\"realtime_notification\","
                        "\"seq\":%" PRIu32 ",\"bpm\":%" PRIu32 ",\"received_at\":\"%s\","
                        "\"received_at_unix_ms\":%s,\"uptime_ms\":%" PRIu32 ","
@@ -2221,6 +2223,7 @@ static void run_mi_job(const mi_job_t *job) {
 
     if (job->type == MI_CMD_HR) {
         int wait_s = job->secs < 5 ? 25 : (job->secs > 45 ? 45 : job->secs);
+        sola_hr_log_begin_session("mi_live");
         clen = sola_mi_build_simple_cmd(2, 1, cmd, sizeof(cmd));
         (void)sess_send_cmd(s, cmd, clen, true);
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -2239,6 +2242,7 @@ static void run_mi_job(const mi_job_t *job) {
             fetch_latest_daily(s);
         }
         save_last_reading(s);
+        sola_hr_log_end_session(3000);
         printf("@sola.mi hr_done live_hr=%" PRIu32 " battery=%d hist=%d disconnect_reason=%d\n",
                s->live_hr_count, s->got_battery ? (int)s->battery_level : -1,
                s->has_daily_summary ? 1 : 0, s_link.disconnect_reason);
@@ -2357,6 +2361,7 @@ static void run_mi_job(const mi_job_t *job) {
 
     // MI_CMD_SYNC: start 8/45 live stats for secs, then list 8/1 + 8/2 and read latest DailyDetails (NO 8/5 ACK!)
     int live_s = job->secs < 5 ? 12 : (job->secs > 60 ? 60 : job->secs);
+    sola_hr_log_begin_session("mi_live");
     vTaskDelay(pdMS_TO_TICKS(80));
     clen = sola_mi_build_simple_cmd(8, 45, cmd, sizeof(cmd));
     (void)sess_send_cmd(s, cmd, clen, true);
@@ -2371,8 +2376,11 @@ static void run_mi_job(const mi_job_t *job) {
     (void)sess_send_cmd(s, cmd, clen, true);
     vTaskDelay(pdMS_TO_TICKS(150));
 
-    fetch_latest_daily(s);
+    if (s_link.connected) {
+        fetch_latest_daily(s);
+    }
     save_last_reading(s);
+    sola_hr_log_end_session(3000);
 
     printf("@sola.mi sync_done files=%u live_hr=%" PRIu32 " pushes_2_79=%" PRIu32 " disconnect_reason=%d\n",
            (unsigned)s->num_file_ids, s->live_hr_count, s->push_79_count, s_link.disconnect_reason);
