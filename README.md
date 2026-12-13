@@ -2,6 +2,8 @@
 
 一台能放在床头、也想带出门的 Muse 语音设备。它可以直接连接小米手环，读取心率和睡眠记录，播放语音或音乐。我们想试试，早晨能不能根据佩戴者的反应，逐步调整叫醒方式。
 
+[一代源码](overlay/esp32/) · [SDK 改动](sdk.patch) · [还原与编译](BUILD.md)
+
 **[参与二代选型讨论 · 推荐便宜的 4G 主板，分享 Android / Linux 开发进度](https://github.com/Dumixlzx/Sola-wake/issues/1)**
 
 SolaWake is a wearable-connected Muse voice terminal. Gen 1 runs on ESP32-S3. For Gen 2 we’re looking for an affordable LTE platform that keeps BLE, push-to-talk and Muse available with the display off. [Share your prototype, costs or blockers here.](https://github.com/Dumixlzx/Sola-wake/issues/1)

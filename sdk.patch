@@ -1,0 +1,743 @@
+diff --git a/esp32/components/muse/muse_audio.c b/esp32/components/muse/muse_audio.c
+index 5f3e699435d1fa8499c6870d766a72b661040aca..c0a5f81d0bc94be95fb179aa97fa7c49f133ba7e 100644
+--- a/esp32/components/muse/muse_audio.c
++++ b/esp32/components/muse/muse_audio.c
+@@ -58,6 +58,9 @@ static int64_t s_short_logged_us;   /* each refused open logs, at most once in 1
+ /* Opening, closing and the volume and gain setters, which other tasks call:
+  * with a board-switched codec supply, none may reach a codec mid-switch. */
+ static SemaphoreHandle_t s_lock;
++/* Serializes speaker writes so background audio playback (sola_audio_cmd) and
++ * the voice task never race on s_out_stereo / s_chain / esp_codec_dev_write. */
++static SemaphoreHandle_t s_spk_lock;
+ static int16_t s_in_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+ static int16_t s_in_mono[MUSE_AUDIO_CHUNK];
+ static int16_t s_out_stereo[MUSE_AUDIO_CHUNK * CHANNELS];
+@@ -276,6 +279,8 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
+ {
+     s_lock = xSemaphoreCreateMutex();
+     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
++    s_spk_lock = xSemaphoreCreateMutex();
++    ESP_RETURN_ON_FALSE(s_spk_lock, ESP_ERR_NO_MEM, TAG, "spk lock");
+     esp_err_t err;
+     if (muse_board->mic_init) {
+         err = muse_board->mic_init();
+@@ -634,38 +639,7 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
+     return ESP_OK;
+ }
+ 
+-esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
+-{
+-    if (!s_chain || !frames) {
+-        return muse_audio_write_chained(mono, frames);
+-    }
+-    int64_t now = esp_timer_get_time();
+-    if (now - s_chain_us > CHAIN_IDLE_US) {
+-        muse_spk_chain_reset(s_chain);   /* (a tail it still held was the end of a sound long gone) */
+-    }
+-    esp_err_t err = ESP_OK;
+-    while (frames && err == ESP_OK) {
+-        int16_t piece[MUSE_AUDIO_CHUNK];
+-        size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
+-        memcpy(piece, mono, n * sizeof(int16_t));
+-        muse_spk_chain_run(s_chain, piece, n, MUSE_AUDIO_RATE);
+-        err = muse_audio_write_chained(piece, n);
+-        mono += n;
+-        frames -= n;
+-    }
+-    s_chain_us = esp_timer_get_time();
+-    return err;
+-}
+-
+-void muse_audio_write_end(void)
+-{
+-    if (s_chain) {
+-        static const int16_t zeros[MUSE_SPK_DSP_LOOKAHEAD];
+-        muse_audio_write(zeros, MUSE_SPK_DSP_LOOKAHEAD);   /* the look-ahead's last 2 ms out */
+-    }
+-}
+-
+-esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
++static esp_err_t write_chained_unlocked(const int16_t *mono, size_t frames)
+ {
+     bool mirror_only = muse_mirror_audio_playback(mono, frames);
+     if (muse_board->mic_init) {
+@@ -696,6 +670,50 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
+     return ESP_OK;
+ }
+ 
++esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
++{
++    if (!frames) return ESP_OK;
++    if (s_spk_lock) xSemaphoreTake(s_spk_lock, portMAX_DELAY);
++    esp_err_t err = ESP_OK;
++    if (!s_chain) {
++        err = write_chained_unlocked(mono, frames);
++    } else {
++        int64_t now = esp_timer_get_time();
++        if (now - s_chain_us > CHAIN_IDLE_US) {
++            muse_spk_chain_reset(s_chain);   /* (a tail it still held was the end of a sound long gone) */
++        }
++        while (frames && err == ESP_OK) {
++            int16_t piece[MUSE_AUDIO_CHUNK];
++            size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
++            memcpy(piece, mono, n * sizeof(int16_t));
++            muse_spk_chain_run(s_chain, piece, n, MUSE_AUDIO_RATE);
++            err = write_chained_unlocked(piece, n);
++            mono += n;
++            frames -= n;
++        }
++        s_chain_us = esp_timer_get_time();
++    }
++    if (s_spk_lock) xSemaphoreGive(s_spk_lock);
++    return err;
++}
++
++void muse_audio_write_end(void)
++{
++    if (s_chain) {
++        static const int16_t zeros[MUSE_SPK_DSP_LOOKAHEAD];
++        muse_audio_write(zeros, MUSE_SPK_DSP_LOOKAHEAD);   /* the look-ahead's last 2 ms out */
++    }
++}
++
++esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
++{
++    if (!frames) return ESP_OK;
++    if (s_spk_lock) xSemaphoreTake(s_spk_lock, portMAX_DELAY);
++    esp_err_t err = write_chained_unlocked(mono, frames);
++    if (s_spk_lock) xSemaphoreGive(s_spk_lock);
++    return err;
++}
++
+ float muse_audio_dbfs(const int16_t *mono, size_t frames)
+ {
+     if (!frames) {
+diff --git a/esp32/components/muse/muse_settings_ui.c b/esp32/components/muse/muse_settings_ui.c
+index b5a9d44b9ffbc9a0732e9a4cb21818d38a903016..f8fb08cf3bce2390b85e85c3525a35684a49fd85 100644
+--- a/esp32/components/muse/muse_settings_ui.c
++++ b/esp32/components/muse/muse_settings_ui.c
+@@ -1409,7 +1409,8 @@ static void proxy_port_done(const char *text) {
+ static void on_proxy_mode(lv_event_t *e) {
+     (void)e;
+     s_proxy_edit.type = s_proxy_edit.type == NETWORK_PROXY_OFF ? NETWORK_PROXY_HTTP
+-                       : s_proxy_edit.type == NETWORK_PROXY_HTTP ? NETWORK_PROXY_SOCKS5 : NETWORK_PROXY_OFF;
++                       : s_proxy_edit.type == NETWORK_PROXY_HTTP ? NETWORK_PROXY_SOCKS5
++                       : s_proxy_edit.type == NETWORK_PROXY_SOCKS5 ? NETWORK_PROXY_HTTPS : NETWORK_PROXY_OFF;
+     if (s_proxy_edit.type == NETWORK_PROXY_OFF) network_proxy_wipe(&s_proxy_edit, sizeof(s_proxy_edit));
+ }
+ 
+@@ -1454,7 +1455,8 @@ static void on_wifi_proxy(lv_event_t *e) {
+ static void tick_proxy(void) {
+     const char *mode = s_proxy_edit.type == NETWORK_PROXY_OFF ? "Off"
+         : s_proxy_edit.type == NETWORK_PROXY_HTTP ? "Manual: HTTP CONNECT"
+-        : s_proxy_edit.type == NETWORK_PROXY_SOCKS5 ? "Manual: SOCKS5" : "Invalid; select mode";
++        : s_proxy_edit.type == NETWORK_PROXY_SOCKS5 ? "Manual: SOCKS5"
++        : s_proxy_edit.type == NETWORK_PROXY_HTTPS ? "Manual: HTTPS CONNECT" : "Invalid; select mode";
+     char port[6];
+     snprintf(port, sizeof(port), "%u", s_proxy_edit.port);
+     set_text(s_proxy_mode, mode);
+diff --git a/esp32/components/network_proxy/CMakeLists.txt b/esp32/components/network_proxy/CMakeLists.txt
+index 41abd067757a4d78ab37abcfe6224e0c876947fd..8b28a4a5ff12b5a64289b5c127744435423bdf46 100644
+--- a/esp32/components/network_proxy/CMakeLists.txt
++++ b/esp32/components/network_proxy/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ idf_component_register(
+-    SRCS "network_proxy.c" "network_proxy_socket.c" "network_proxy_tls.c"
++    SRCS "network_proxy.c" "network_proxy_socket.c" "network_proxy_tls.c" "network_proxy_https.c"
+     INCLUDE_DIRS "include"
+     REQUIRES cjson esp-tls tcp_transport
+     PRIV_REQUIRES esp_timer
+diff --git a/esp32/components/network_proxy/include/network_proxy.h b/esp32/components/network_proxy/include/network_proxy.h
+index 96b62b77ae74f5d2094a7e300062779dab77e44f..57f9d128e19015dbb641e7274d12fe41b4b00bab 100644
+--- a/esp32/components/network_proxy/include/network_proxy.h
++++ b/esp32/components/network_proxy/include/network_proxy.h
+@@ -24,6 +24,7 @@ typedef enum {
+     NETWORK_PROXY_HTTP,
+     NETWORK_PROXY_SOCKS5,
+     NETWORK_PROXY_INVALID,   // corrupt saved settings fail closed
++    NETWORK_PROXY_HTTPS,
+ } network_proxy_type_t;
+ 
+ #define NETWORK_PROXY_HOST_MAX 127
+@@ -38,6 +39,7 @@ typedef struct network_proxy_config {
+ 
+ bool network_proxy_valid(const network_proxy_config_t *proxy);
+ bool network_proxy_equal(const network_proxy_config_t *a, const network_proxy_config_t *b);
++const char *network_proxy_type_name(network_proxy_type_t type);
+ // Missing object means Off. Invalid input sets INVALID and returns false.
+ bool network_proxy_parse(const cJSON *object, network_proxy_config_t *out);
+ cJSON *network_proxy_json(const network_proxy_config_t *proxy);
+diff --git a/esp32/components/network_proxy/include/network_proxy_tls.h b/esp32/components/network_proxy/include/network_proxy_tls.h
+index cbd5be6a187e6c1d20808e5577936d82aec72b9b..757d5fe79f9a1efdce064dda0ad7a7cc4be84e8c 100644
+--- a/esp32/components/network_proxy/include/network_proxy_tls.h
++++ b/esp32/components/network_proxy/include/network_proxy_tls.h
+@@ -19,6 +19,8 @@ extern "C" {
+ // Memory-only snapshot: transport tasks never read NVS.
+ void network_proxy_set_active(const network_proxy_config_t *proxy);
+ void network_proxy_get_active(network_proxy_config_t *out);
++// An enabled device-wide proxy takes precedence on all Wi-Fi networks.
++void network_proxy_set_default(const network_proxy_config_t *proxy);
+ // Same return/ownership contract as esp_tls_conn_new_sync. Blocking TLS only.
+ int network_proxy_tls_connect(const char *host, int hostlen, int port,
+                                const esp_tls_cfg_t *cfg, esp_tls_t *tls);
+diff --git a/esp32/components/network_proxy/network_proxy.c b/esp32/components/network_proxy/network_proxy.c
+index c2c7d3da6b2b0faa097eca38e041e8ab28dbbd3d..c54cddee57163e3818c5a9a844d6608d6b952487 100644
+--- a/esp32/components/network_proxy/network_proxy.c
++++ b/esp32/components/network_proxy/network_proxy.c
+@@ -49,12 +49,23 @@ static bool host_valid(const char *host) {
+ bool network_proxy_valid(const network_proxy_config_t *p) {
+     if (!p) return false;
+     if (p->type == NETWORK_PROXY_OFF) return true;
+-    return (p->type == NETWORK_PROXY_HTTP || p->type == NETWORK_PROXY_SOCKS5)
++    return (p->type == NETWORK_PROXY_HTTP || p->type == NETWORK_PROXY_SOCKS5
++            || p->type == NETWORK_PROXY_HTTPS)
+         && host_valid(p->host) && p->port
+         && strnlen(p->username, sizeof(p->username)) <= NETWORK_PROXY_AUTH_MAX
+         && strnlen(p->password, sizeof(p->password)) <= NETWORK_PROXY_AUTH_MAX
+         && (!p->password[0] || p->username[0])
+-        && (p->type != NETWORK_PROXY_HTTP || !strchr(p->username, ':'));
++        && (p->type == NETWORK_PROXY_SOCKS5 || !strchr(p->username, ':'));
++}
++
++const char *network_proxy_type_name(network_proxy_type_t type) {
++    switch (type) {
++        case NETWORK_PROXY_OFF: return "off";
++        case NETWORK_PROXY_HTTP: return "http";
++        case NETWORK_PROXY_SOCKS5: return "socks5";
++        case NETWORK_PROXY_HTTPS: return "https";
++        default: return "invalid";
++    }
+ }
+ 
+ bool network_proxy_equal(const network_proxy_config_t *a, const network_proxy_config_t *b) {
+@@ -80,6 +91,7 @@ bool network_proxy_parse(const cJSON *o, network_proxy_config_t *out) {
+     if (!strcmp(type->valuestring, "off")) return true;
+     if (!strcmp(type->valuestring, "http")) out->type = NETWORK_PROXY_HTTP;
+     else if (!strcmp(type->valuestring, "socks5")) out->type = NETWORK_PROXY_SOCKS5;
++    else if (!strcmp(type->valuestring, "https")) out->type = NETWORK_PROXY_HTTPS;
+     else goto invalid;
+     if (!cJSON_IsNumber(port) || port->valuedouble < 1 || port->valuedouble > 65535
+         || port->valuedouble != port->valueint) goto invalid;
+@@ -97,9 +109,7 @@ invalid:
+ 
+ cJSON *network_proxy_json(const network_proxy_config_t *p) {
+     cJSON *o = cJSON_CreateObject();
+-    const char *type = p->type == NETWORK_PROXY_OFF ? "off"
+-                     : p->type == NETWORK_PROXY_HTTP ? "http"
+-                     : p->type == NETWORK_PROXY_SOCKS5 ? "socks5" : "invalid";
++    const char *type = network_proxy_type_name(p->type);
+     bool ok = o && cJSON_AddStringToObject(o, "type", type);
+     if (p->type != NETWORK_PROXY_OFF) {
+         ok = ok && cJSON_AddStringToObject(o, "host", p->host)
+diff --git a/esp32/components/network_proxy/network_proxy_socket.c b/esp32/components/network_proxy/network_proxy_socket.c
+index d28e5312628ce19b477e1a52f56ab66e833d1ef1..3470faa3989025e1823860445daa4fcb26ebbfb6 100644
+--- a/esp32/components/network_proxy/network_proxy_socket.c
++++ b/esp32/components/network_proxy/network_proxy_socket.c
+@@ -8,7 +8,7 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
+-#include "network_proxy.h"
++#include "network_proxy_internal.h"
+ 
+ #include <arpa/inet.h>
+ #include <errno.h>
+@@ -71,8 +71,9 @@ static void base64(const unsigned char *in, size_t n, char *out) {
+     out[w] = 0;
+ }
+ 
+-static bool http_connect(int fd, const network_proxy_config_t *p,
+-                         const char *host, int port, int64_t deadline) {
++bool proxy_http_connect(proxy_transfer_fn transfer, void *ctx,
++                        const network_proxy_config_t *p,
++                        const char *host, int port, int64_t deadline) {
+     char auth[2 * NETWORK_PROXY_AUTH_MAX + 2];
+     char encoded[4 * ((sizeof(auth) + 2) / 3) + 1] = {0};
+     if (p->username[0]) {
+@@ -87,7 +88,7 @@ static bool http_connect(int fd, const network_proxy_config_t *p,
+         ipv6 ? "[" : "", host, ipv6 ? "]" : "", port,
+         p->username[0] ? "Proxy-Authorization: Basic " : "", encoded,
+         p->username[0] ? "\r\n" : "");
+-    bool ok = n > 0 && (size_t)n < sizeof(request) && transfer(fd, request, n, true, deadline);
++    bool ok = n > 0 && (size_t)n < sizeof(request) && transfer(ctx, request, n, true, deadline);
+     network_proxy_wipe(auth, sizeof(auth));
+     network_proxy_wipe(encoded, sizeof(encoded));
+     network_proxy_wipe(request, sizeof(request));
+@@ -97,7 +98,7 @@ static bool http_connect(int fd, const network_proxy_config_t *p,
+     unsigned tail = 0;
+     for (unsigned i = 0; i < 4096; i++) {
+         unsigned char c;
+-        if (!transfer(fd, &c, 1, false, deadline)) return false;
++        if (!transfer(ctx, &c, 1, false, deadline)) return false;
+         if (i < sizeof(status) - 1) status[i] = c;
+         tail = (tail << 8) | c;
+         if (tail == 0x0d0a0d0a) {
+@@ -110,6 +111,10 @@ static bool http_connect(int fd, const network_proxy_config_t *p,
+     return false;
+ }
+ 
++static bool socket_transfer(void *ctx, void *buf, size_t len, bool write, int64_t deadline) {
++    return transfer(*(const int *)ctx, buf, len, write, deadline);
++}
++
+ static bool socks_connect(int fd, const network_proxy_config_t *p,
+                           const char *host, int port, int64_t deadline) {
+     // Offer only the configured method, so authentication cannot downgrade.
+@@ -167,6 +172,13 @@ int network_proxy_open(const network_proxy_config_t *p, const char *host,
+     }
+     bool direct = p->type == NETWORK_PROXY_OFF || network_proxy_local_host(host);
+     if (!direct && !network_proxy_valid(p)) return -1;
++    if (!direct && p->type == NETWORK_PROXY_HTTPS) {
++#ifdef ESP_PLATFORM
++        return proxy_https_open(p, host, port, timeout_ms);
++#else
++        return -1;
++#endif
++    }
+     const char *peer = direct ? host : p->host;
+     char service[6];
+     snprintf(service, sizeof(service), "%u", direct ? port : p->port);
+@@ -195,7 +207,7 @@ next:
+     freeaddrinfo(addresses);
+     if (fd < 0) return -1;
+     bool ok = direct || (p->type == NETWORK_PROXY_HTTP
+-        ? http_connect(fd, p, host, port, deadline)
++        ? proxy_http_connect(socket_transfer, &fd, p, host, port, deadline)
+         : socks_connect(fd, p, host, port, deadline));
+     if (ok) {
+         int flags = fcntl(fd, F_GETFL, 0);
+diff --git a/esp32/components/network_proxy/network_proxy_tls.c b/esp32/components/network_proxy/network_proxy_tls.c
+index b55249873380a510c80d27004f14da0351c6ba58..929806adc03bcd3f260640b9785b18c690365e7b 100644
+--- a/esp32/components/network_proxy/network_proxy_tls.c
++++ b/esp32/components/network_proxy/network_proxy_tls.c
+@@ -22,6 +22,7 @@
+ 
+ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+ static network_proxy_config_t s_active;
++static network_proxy_config_t s_default;
+ 
+ void network_proxy_set_active(const network_proxy_config_t *p) {
+     portENTER_CRITICAL(&s_lock);
+@@ -31,7 +32,13 @@ void network_proxy_set_active(const network_proxy_config_t *p) {
+ 
+ void network_proxy_get_active(network_proxy_config_t *out) {
+     portENTER_CRITICAL(&s_lock);
+-    *out = s_active;
++    *out = s_default.type == NETWORK_PROXY_OFF ? s_active : s_default;
++    portEXIT_CRITICAL(&s_lock);
++}
++
++void network_proxy_set_default(const network_proxy_config_t *p) {
++    portENTER_CRITICAL(&s_lock);
++    s_default = *p;
+     portEXIT_CRITICAL(&s_lock);
+ }
+ 
+diff --git a/esp32/devices/sdkconfig.muse-waveshare-s3-185c b/esp32/devices/sdkconfig.muse-waveshare-s3-185c
+index 89af2e9f8815641743fe947dbf6fb9e5e9b98a4c..037d644974d13356af91a47d4d10f9d56e18aa23 100644
+--- a/esp32/devices/sdkconfig.muse-waveshare-s3-185c
++++ b/esp32/devices/sdkconfig.muse-waveshare-s3-185c
+@@ -68,5 +68,15 @@ CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+ CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+ CONFIG_PM_PROFILING=y
+ 
++# Preserve internal/DMA headroom for TLS, audio, BLE companion and vm_auth_rfsh
++# (matches waveshare-s3-206): code/rodata already run from PSRAM above, so
++# eligible Muse/setup stacks and CPU-only static buffers can live in PSRAM,
++# and allocations >= 1 KiB prefer PSRAM to prevent internal RAM fragmentation.
++CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
++CONFIG_MUSE_STACKS_IN_PSRAM=y
++CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
++CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
++CONFIG_BT_NIMBLE_MAX_BONDS=6
++
+ # Set your SDK token in build-muse-waveshare-s3-185c/sdkconfig (ignored by
+ # Git), not here.
+diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
+index 8ea7608b36ffb17cf634b8cbcf74d25fceca488f..eb3e3d947150d45ccec68090412f0c420f77c3bd 100644
+--- a/esp32/main/CMakeLists.txt
++++ b/esp32/main/CMakeLists.txt
+@@ -62,6 +62,10 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
+     list(APPEND GADGET_SRCS "sdk_token_console.c")
+ endif()
+ 
++if(CONFIG_SOLA_BLE_PROBE)
++    list(APPEND GADGET_SRCS "sola_ble_probe.c" "sola_mi_proto.c" "sola_mi_ble.c" "sola_audio_cmd.c" "sola_sd.c")
++endif()
++
+ set(GADGET_REQUIRES
+     nvs_flash
+     network_proxy
+@@ -95,6 +99,7 @@ set(GADGET_REQUIRES
+     mbedtls
+     efuse
+     muse
++    minimp3
+     muse_gadget_ble
+     muse_image_id
+     # WebAssembly apps (CONFIG_MUSE_WASM_APPS); without them it builds nothing.
+@@ -195,6 +200,11 @@ if(CONFIG_HOMEHUB_LED_BACKEND_WAVESHARE_S3_ST7796)
+     list(APPEND GADGET_REQUIRES esp_lcd_st7796)
+ endif()
+ 
++# Resolve the Rev2.0 card reader dependencies before Kconfig is loaded.
++if(IDF_TARGET STREQUAL "esp32s3")
++    list(APPEND GADGET_REQUIRES fatfs esp_driver_sdmmc sdmmc)
++endif()
++
+ if(CONFIG_HOMEHUB_SENSECAP_SENSORS)
+     list(APPEND GADGET_SRCS "sensecap_sensors.c")
+ endif()
+diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
+index 29c6452bb791f31af7e8334bb70ce001543e32b2..050dd8420e1d9153dced7eca99d4c56a7edcca2c 100644
+--- a/esp32/main/Kconfig.projbuild
++++ b/esp32/main/Kconfig.projbuild
+@@ -97,6 +97,15 @@ menu "ESP32 Device SDK"
+             battery runtime testing; other profiles retain their defaults.
+             Boards with a runtime Wi-Fi power policy may override this mode.
+ 
++    config HOMEHUB_WS_KEEPALIVE_SEC
++        int "Muse WebSocket keepalive interval (seconds)"
++        range 5 60
++        default 60
++        help
++            Ping an idle Muse connection to keep mobile hotspots and proxies
++            active. The session reconnects after two and a half intervals
++            without any inbound traffic.
++
+     config HOMEHUB_WIFI_SSID
+         string "WiFi SSID override (dev iteration)"
+         default ""
+@@ -1030,4 +1039,14 @@ config MUSE_GADGET_TEST_BUILD
+         the token proof, allows bench streams, and notifies every factory-test press. Muse's
+         phone setup service (components/muse/muse_ble.c) works the same in every build.
+ 
++config SOLA_BLE_PROBE
++    bool "Sola Wake BLE Central discovery and standard HRS (0x180D/0x2A37) verifier"
++    depends on BT_NIMBLE_ENABLED && BT_NIMBLE_ROLE_CENTRAL && BT_NIMBLE_ROLE_OBSERVER && BT_NIMBLE_GATT_CLIENT
++    default n
++    help
++        Adds on-demand USB serial console commands (>sola.ble.*) to scan nearby
++        BLE peripherals, inspect GATT tables, and subscribe to standard Heart
++        Rate Service (0x180D / 0x2A37) notifications using the shared NimBLE
++        host. Does nothing at boot until invoked over the serial console.
++
+ endmenu
+diff --git a/esp32/main/app.c b/esp32/main/app.c
+index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..f404ef6012094417d657855b9f734f4af4cc3315 100644
+--- a/esp32/main/app.c
++++ b/esp32/main/app.c
+@@ -69,6 +69,12 @@
+ #if CONFIG_HOMEHUB_BLE_COMMANDS
+ #include "ble_commands.h"
+ #endif
++#if CONFIG_SOLA_BLE_PROBE
++#include "sola_mi_ble.h"
++#if CONFIG_MUSE_ENABLED
++#include "sola_audio_cmd.h"
++#endif
++#endif
+ #include "ble_server.h"
+ #include "resetup_gap.h"
+ #include "helper_task.h"
+@@ -2102,7 +2108,7 @@ static void vm_auth_refresh_task(void *arg) {
+             ESP_LOGI(TAG, "skipping VM credential refresh; another operation is active");
+             finish_vm_auth_refresh_task();
+             stack_monitor_record(NULL);
+-            vTaskDelete(NULL);
++            helper_task_delete(NULL);
+             return;
+         }
+     }
+@@ -2121,7 +2127,7 @@ static void vm_auth_refresh_task(void *arg) {
+     }
+     finish_vm_auth_refresh_task();
+     stack_monitor_record(NULL);
+-    vTaskDelete(NULL);
++    helper_task_delete(NULL);
+ }
+ 
+ static void schedule_vm_auth_refresh(void) {
+@@ -2141,7 +2147,9 @@ static void schedule_vm_auth_refresh(void) {
+     s_last_vm_auth_refresh_attempt_us = now;
+     auth_lock_give();
+ 
+-    if (xTaskCreate(vm_auth_refresh_task, "vm_auth_rfsh", 8192, NULL, 4, NULL) != pdPASS) {
++    // Put its 8 KB stack in PSRAM on boards with XIP from PSRAM (like list_vms
++    // and muse_vm) so internal RAM fragmentation can never block token refresh.
++    if (helper_task_create(vm_auth_refresh_task, "vm_auth_rfsh", 8192, NULL, 4, NULL) != pdPASS) {
+         auth_lock_take();
+         s_vm_auth_refresh_pending = false;
+         auth_lock_give();
+@@ -3728,6 +3736,16 @@ static cJSON *on_ws_command(
+         return ble_commands_handle(command, params, request_id, session_generation);
+     }
+ #endif
++#if CONFIG_SOLA_BLE_PROBE
++    if (sola_mi_ble_handles_command(command)) {
++        return sola_mi_ble_ws_command(command, params, request_id, session_generation);
++    }
++#if CONFIG_MUSE_ENABLED
++    if (sola_audio_handles_command(command)) {
++        return sola_audio_ws_command(command, params, request_id, session_generation);
++    }
++#endif
++#endif
+ #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
+     // A BLE-only gadget's VM is the phone's choice (the device session):
+     // these go to the account API and the gadget's own TLS session, which
+@@ -5292,6 +5310,9 @@ void app_run(void) {
+     }
+     muse_boot_mark("nvs");
+     owner_data_resume();   // the last owner's partitions, if a restart or power cut stopped their wipe
++#if CONFIG_SOLA_BLE_PROBE
++    sola_mi_ble_init();
++#endif
+ #if CONFIG_MUSE_GADGET_BLE_AUDIO
+     // A re-provisioning cut short by a power loss left the old setup aside:
+     // put it back before anything reads the setup (with its clips).
+@@ -5318,6 +5339,9 @@ void app_run(void) {
+     muse_boot_mark("identity");
+ #if CONFIG_MUSE_ENABLED
+     muse_glue_storage_ready();
++#if CONFIG_SOLA_BLE_PROBE
++    sola_audio_init();
++#endif
+ #endif
+ #if CONFIG_MUSE_GADGET_BLE_AUDIO
+     mg_glue_start();
+diff --git a/esp32/main/ble_server.c b/esp32/main/ble_server.c
+index 2833927b2379e6aa15b1e730b128b222d75cda74..7f197d97d36e4f9cb7ec3932762fd1bfa8ebac80 100644
+--- a/esp32/main/ble_server.c
++++ b/esp32/main/ble_server.c
+@@ -63,6 +63,9 @@
+ #include "resetup_gap.h"
+ #include "app.h"
+ #include "factory_test.h"
++#if CONFIG_SOLA_BLE_PROBE
++#include "sola_mi_ble.h"
++#endif
+ #if CONFIG_MUSE_GATT_DBHASH
+ #include "gatt_dbhash.h"
+ #endif
+@@ -1868,6 +1871,9 @@ bool ble_server_forget_bonds_but_connected(void) {
+     int dropped = 0;
+     for (int i = 0; i < n; i++) {
+         if (ble_addr_cmp(&peers[i], &desc.peer_id_addr) == 0) continue;   // the connected phone keeps its bond
++#if CONFIG_SOLA_BLE_PROBE
++        if (sola_mi_ble_is_saved_peer(peers[i].val, peers[i].type)) continue;  // keep paired wearable bond
++#endif
+         int rc = ble_gap_unpair(&peers[i]);
+         if (rc != 0 && rc != BLE_HS_ENOENT) {
+             ESP_LOGE(TAG, "couldn't forget a bonded phone (rc=%d)", rc);
+diff --git a/esp32/main/muse_glue.c b/esp32/main/muse_glue.c
+index 1b75bc0246121f8f35a2372b7aa252d790c83502..459401a3c45ccf827d95fdae8c8708d8c46071c5 100644
+--- a/esp32/main/muse_glue.c
++++ b/esp32/main/muse_glue.c
+@@ -49,6 +49,13 @@
+ #if CONFIG_GADGET_SDK_TOKEN_CONSOLE
+ #include "sdk_token_console.h"
+ #endif
++#if CONFIG_SOLA_BLE_PROBE
++#include "sola_ble_probe.h"
++#include "sola_mi_ble.h"
++#if CONFIG_MUSE_ENABLED
++#include "sola_audio_cmd.h"
++#endif
++#endif
+ #include "session_image.h"
+ #include "mg_face.h"
+ #include "muse_clock.h"
+@@ -1057,6 +1064,19 @@ static bool glue_console_command(const char *line) {
+     if (mg_face_console(line)) {
+         return true;
+     }
++#endif
++#if CONFIG_SOLA_BLE_PROBE
++    if (sola_ble_probe_console(line)) {
++        return true;
++    }
++    if (sola_mi_ble_console(line)) {
++        return true;
++    }
++#if CONFIG_MUSE_ENABLED
++    if (sola_audio_console(line)) {
++        return true;
++    }
++#endif
+ #endif
+     // clock=UNIX_SECONDS[,OFFSET_MINUTES]: the time as a phone sets it
+     // (device action set_unix_time, muse_clock.h), for a bench gadget with no
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index 4734a1ac1e8ae4b82c8ffa700c0edad16c97e996..b0c4fd0e3d4e0cd3749c5332cd2cec3a4240060f 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -19,6 +19,12 @@
+ #if CONFIG_MUSE_WASM_APPS
+ #include "muse_apps.h"
+ #endif
++#if CONFIG_SOLA_BLE_PROBE
++#include "sola_mi_ble.h"
++#if CONFIG_MUSE_ENABLED
++#include "sola_audio_cmd.h"
++#endif
++#endif
+ #include "stack_monitor.h"
+ #include "muse_wdt.h"
+ #include "muse_stack.h"
+@@ -121,12 +127,12 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
+ #define RECONNECT_MAX_MS          15000
+ #define RECONNECT_AUTH_FAILED_MS  60000
+ #define RECONNECT_DELAY_STEP_MS   250
+-#define KEEPALIVE_INTERVAL_MS     60000
++#define KEEPALIVE_INTERVAL_MS     (CONFIG_HOMEHUB_WS_KEEPALIVE_SEC * 1000)
+ // A half-open TCP connection (the WAN drops, then comes back with the NAT
+ // mapping gone) keeps accepting our writes, so a send failure can take lwIP's
+ // whole retransmit budget (15+ minutes) to surface. Only inbound traffic proves
+ // the VM can still reach us: give up after two unanswered keepalive pings.
+-#define RX_IDLE_TIMEOUT_MS        150000
++#define RX_IDLE_TIMEOUT_MS        (KEEPALIVE_INTERVAL_MS * 5 / 2)
+ #define POWER_SAVE_QUIET_MS       1000    // noise_ctrl_set_power_save(): quiet this long,
+ #define POWER_SAVE_POLL_MS        100     // then poll this often
+ #define IDLE_QUIET_MS             50      // otherwise quiet this long,
+@@ -2378,6 +2384,12 @@ static char *build_register_json(void) {
+ #if CONFIG_HOMEHUB_BLE_COMMANDS
+     ble_commands_register(commands);
+ #endif
++#if CONFIG_SOLA_BLE_PROBE
++    sola_mi_ble_register_commands(commands);
++#if CONFIG_MUSE_ENABLED
++    sola_audio_register_commands(commands);
++#endif
++#endif
+ #if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
+     // SAFE mode on a build without musegadgets: link.register lists
+     // only what says how the device is.
+diff --git a/esp32/main/sdk_token_console.c b/esp32/main/sdk_token_console.c
+index 3687f5d974c5a184347697dfa7f117cb036ac5f1..b94e060d464378c4afa67d02374786fcb46a7742 100644
+--- a/esp32/main/sdk_token_console.c
++++ b/esp32/main/sdk_token_console.c
+@@ -97,8 +97,7 @@ static bool proxy_command(const char *line) {
+         // Status deliberately excludes user names and passwords.
+         cJSON *status = cJSON_CreateObject();
+         bool built = status && cJSON_AddStringToObject(status, "ssid", ssid->valuestring)
+-            && cJSON_AddStringToObject(status, "type", proxy.type == NETWORK_PROXY_OFF ? "off"
+-                : proxy.type == NETWORK_PROXY_HTTP ? "http" : proxy.type == NETWORK_PROXY_SOCKS5 ? "socks5" : "invalid")
++            && cJSON_AddStringToObject(status, "type", network_proxy_type_name(proxy.type))
+             && cJSON_AddStringToObject(status, "host", proxy.host)
+             && cJSON_AddNumberToObject(status, "port", proxy.port)
+             && cJSON_AddBoolToObject(status, "authenticated", proxy.username[0] != 0)
+@@ -118,7 +117,33 @@ done:
+     return true;
+ }
+ 
++static bool default_proxy_command(const char *line) {
++    const char *prefix = "wifi_proxy_default=";
++    const bool query = strcmp(line, "wifi_proxy_default?") == 0;
++    if (!query && strncmp(line, prefix, strlen(prefix))) return false;
++    network_proxy_config_t proxy;
++    if (query) {
++        wifi_known_get_default_proxy(&proxy);
++        printf("@wifi_proxy_default type=%s host=%s port=%u authenticated=%d\n",
++               network_proxy_type_name(proxy.type), proxy.host, proxy.port, proxy.username[0] != 0);
++    } else {
++        cJSON *object = cJSON_Parse(line + strlen(prefix));
++        bool ok = object && network_proxy_parse(object, &proxy)
++                  && wifi_known_set_default_proxy(&proxy);
++        network_proxy_delete_json(object);
++        if (ok) {
++            network_proxy_set_default(&proxy);
++            wifi_mgr_disconnect();
++        }
++        printf("@wifi_proxy_default %s\n", ok ? "saved" : "error invalid_or_storage");
++    }
++    network_proxy_wipe(&proxy, sizeof(proxy));
++    fflush(stdout);
++    return true;
++}
++
+ bool sdk_token_console_command(const char *line) {
++    if (default_proxy_command(line)) return true;
+     if (proxy_command(line)) return true;
+     if (!strcmp(line, "version")) {
+         // The web flasher reads the version back before it says Done.
+diff --git a/esp32/main/wifi_known.c b/esp32/main/wifi_known.c
+index 8dc4c81ecf444729d8e3c9aed91a5accf36f2432..31db52c5c68ee6580b79cab8263675f8817e7748 100644
+--- a/esp32/main/wifi_known.c
++++ b/esp32/main/wifi_known.c
+@@ -33,6 +33,7 @@ static const char *TAG = "link.wifi_known";
+ #define OTHERS_KEY   "wifi_others"
+ #define CHANNEL_KEY  "wifi_channel"
+ #define PROXY_KEY    "wifi_proxy"
++#define DEFAULT_PROXY_KEY "wifi_proxy_def"
+ #define PROXY_JSON_MAX 1280
+ 
+ // The NVS string limit; saving drops the oldest networks until their
+@@ -405,6 +406,39 @@ bool wifi_known_get_proxy(const char *ssid, network_proxy_config_t *out) {
+     return at >= 0;
+ }
+ 
++bool wifi_known_get_default_proxy(network_proxy_config_t *out) {
++    char *json = malloc(PROXY_JSON_MAX);
++    memset(out, 0, sizeof(*out));
++    if (!json) {
++        out->type = NETWORK_PROXY_INVALID;
++        return false;
++    }
++    lock();
++    bool found = config_get_str(DEFAULT_PROXY_KEY, json, PROXY_JSON_MAX);
++    unlock();
++    cJSON *object = found ? cJSON_Parse(json) : NULL;
++    bool ok = !found || (object && network_proxy_parse(object, out));
++    if (!ok) out->type = NETWORK_PROXY_INVALID;
++    network_proxy_delete_json(object);
++    network_proxy_wipe(json, PROXY_JSON_MAX);
++    free(json);
++    return ok;
++}
++
++bool wifi_known_set_default_proxy(const network_proxy_config_t *proxy) {
++    if (!network_proxy_valid(proxy)) return false;
++    cJSON *object = network_proxy_json(proxy);
++    char *json = object ? cJSON_PrintUnformatted(object) : NULL;
++    network_proxy_delete_json(object);
++    if (!json) return false;
++    lock();
++    bool ok = config_set_str(DEFAULT_PROXY_KEY, json);
++    unlock();
++    network_proxy_wipe(json, strlen(json));
++    cJSON_free(json);
++    return ok;
++}
++
+ wifi_known_list_t *wifi_known_snapshot(void) {
+     wifi_known_list_t *list = malloc(sizeof(*list));
+     if (!list) return NULL;
+diff --git a/esp32/main/wifi_known.h b/esp32/main/wifi_known.h
+index 80d7713f29f1600d021aaeed8506e72015abdf27..39cede4780ddff7fc46aa8bd1bf4849c3396fece 100644
+--- a/esp32/main/wifi_known.h
++++ b/esp32/main/wifi_known.h
+@@ -80,6 +80,8 @@ void wifi_known_drop(wifi_known_list_t *snapshot);
+ // Existing remembered networks only. NULL is not an Off setting.
+ bool wifi_known_set_proxy(const char *ssid, const network_proxy_config_t *proxy);
+ bool wifi_known_get_proxy(const char *ssid, network_proxy_config_t *out);
++bool wifi_known_get_default_proxy(network_proxy_config_t *out);
++bool wifi_known_set_default_proxy(const network_proxy_config_t *proxy);
+ 
+ // The proxy a join of ssid with this password uses: the saved network's,
+ // unless the saved one had a password and this join has none, or the
+diff --git a/esp32/main/wifi_mgr.c b/esp32/main/wifi_mgr.c
+index 88514a69ddce1a6815bb95e7d285af45e36e66ba..903b0deca8a57790ca3c29d4334136edd97dc1a5 100644
+--- a/esp32/main/wifi_mgr.c
++++ b/esp32/main/wifi_mgr.c
+@@ -560,6 +560,8 @@ bool wifi_mgr_connect(const char *ssid, const char *password, int timeout_ms) {
+     network_proxy_config_t proxy;
+     wifi_known_join_proxy(ssid, password, &proxy);
+     network_proxy_set_active(&proxy);
++    wifi_known_get_default_proxy(&proxy);
++    network_proxy_set_default(&proxy);
+     network_proxy_wipe(&proxy, sizeof(proxy));
+ 
+     s_retry = 0;
