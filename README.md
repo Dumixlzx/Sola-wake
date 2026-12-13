@@ -62,3 +62,12 @@ SolaWake is a wearable-connected Muse voice terminal. Gen 1 runs on ESP32-S3. Fo
 - [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge) 的睡眠解析工作也为记录格式提供了参考。
 
 这是独立社区项目。欢迎在 [Issue #1](https://github.com/Dumixlzx/Sola-wake/issues/1) 介绍你做到了哪一步。请用脱敏后的测试摘要，保留自己的令牌、配对信息、网络配置和个人健康记录。
+
+## 开源许可
+
+SolaWake 自有代码与文档采用 [Apache License 2.0](LICENSE)。欢迎学习、修改、再分发和商用。分发时请附带许可文本、保留适用的版权及归属声明，并在修改过的文件中标明改动。
+
+上游与第三方材料按各自的许可使用。
+
+- [Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk/blob/69256cc992fa80d1f9b7148e7718c1809f9af60f/LICENSE) 的主许可为 Apache-2.0。SDK 内单独标注许可的依赖、字体和资源沿用各自条款。
+- [Freeband](https://github.com/cobanov/freeband#license) 的代码采用 MIT 许可。其来自 Gadgetbridge 的 `gb_*.json` 测试样本采用 AGPL-3.0-or-later，Open Sauce Sans 字体采用 SIL Open Font License。引用这些项目不改变其原有许可。
