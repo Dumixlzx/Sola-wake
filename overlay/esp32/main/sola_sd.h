@@ -32,6 +32,9 @@ void sola_sd_release(void);
 bool sola_sd_is_mounted(void);
 uint32_t sola_sd_refcount(void);
 
+/* Console commands (>sola.sd.put.*, >sola.font.status, >sola.font.reload). */
+bool sola_sd_console(const char *line);
+
 #ifdef __cplusplus
 }
 #endif

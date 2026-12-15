@@ -1,3 +1,170 @@
+diff --git a/esp32/components/muse/CMakeLists.txt b/esp32/components/muse/CMakeLists.txt
+index 50cc1d48178a7415ae62ba66eb025a7b50edf3a2..6ea7eefd52e7896f127f0c59804037ff72915eaf 100644
+--- a/esp32/components/muse/CMakeLists.txt
++++ b/esp32/components/muse/CMakeLists.txt
+@@ -129,6 +129,8 @@ if(CONFIG_MUSE_ENABLED)
+     list(APPEND srcs "muse_chat_text.c")
+     if(CONFIG_MUSE_CJK_FONT_NOTO)
+         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
++    elseif(CONFIG_MUSE_CJK_FONT_SD)
++        list(APPEND srcs "fonts/muse_font_cjk_sd.c")        # microSD full CJK + tiny Flash UI fallback
+     elseif(CONFIG_MUSE_CJK_FONT)
+         list(APPEND srcs "fonts/muse_font_cjk_16.c")
+     endif()
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+index 168cbebf4fe7f6059b9efe2b10e1d0f4cd875a5f..4fad03989547cf01db1b2be57c325f73cd54ec7d 100644
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -544,6 +544,18 @@ menu "Muse"
+             and the subtitles' capabilities say Latin-1 only, so a client
+             sends no CJK.
+ 
++    config MUSE_CJK_FONT_SD
++        bool "Load full CJK font from microSD (/sola_sd/FONTS/CJK16.BIN)"
++        depends on MUSE_CJK_FONT && !MUSE_CJK_FONT_NOTO && !MUSE_UI_FREEINK
++        default n
++        help
++            Replaces the 1.2 MB compiled-in CJK bitmap table with a tiny (~15 KB)
++            Simplified Chinese UI fallback table in Flash plus an on-demand
++            microSD reader with a 512-glyph PSRAM LRU cache (~28 KB). Frees
++            ~1.18 MB of Flash and ~1.18 MB of PSRAM while keeping full CJK
++            coverage when /sola_sd/FONTS/CJK16.BIN is present and automatically
++            recovering if the SD card is removed and reinserted.
++
+     config MUSE_CJK_FONT_NOTO
+         bool "Draw CJK captions with Noto Sans SC instead of Unifont"
+         depends on MUSE_CJK_FONT
+@@ -622,8 +634,27 @@ menu "Muse"
+             help
+                 Also translates the touch boards' settings pages and the
+                 latest-reply page.
++
++        config MUSE_UI_LANG_ZH
++            bool "Simplified Chinese"
++            select MUSE_CJK_FONT
++            help
++                Translates the status line, captions, menus, pairing card,
++                latest-reply page and touch settings pages into Simplified
++                Chinese, reusing the built-in CJK font.
+     endchoice
+ 
++    config MUSE_DISABLE_WIFI_NAP
++        bool "Keep Wi-Fi connected while screen is off on battery"
++        depends on MUSE_ENABLED
++        default n
++        help
++            By default, Muse disconnects Wi-Fi after 2 minutes of screen-off
++            battery rest (Wi-Fi Nap), which lets phone hotspots sleep and lets
++            idle cloud VMs hibernate. Enable this to keep Wi-Fi associated
++            (using modem/light sleep) and keep the 15s keepalive running while
++            the screen is off.
++
+     choice MUSE_JC3248W535_MIC
+         prompt "JC3248W535: added microphone"
+         depends on MUSE_BOARD_GUITION_JC3248W535
+diff --git a/esp32/components/muse/boards/board_waveshare_s3_185c.c b/esp32/components/muse/boards/board_waveshare_s3_185c.c
+index 5aba1a489e675576f0821ee487112a960acb04b8..9d5483af9d0f69e1902133a5098a8253945dbeb2 100644
+--- a/esp32/components/muse/boards/board_waveshare_s3_185c.c
++++ b/esp32/components/muse/boards/board_waveshare_s3_185c.c
+@@ -20,6 +20,8 @@
+  * and touch resets live on its EXIO2/EXIO1 pins), no PMU. BOOT (GPIO0) is the
+  * talk button; holding a finger on the face tile also talks.
+  */
++#include <stdatomic.h>
++
+ #include "driver/gpio.h"
+ #include "driver/i2c_master.h"
+ #include "driver/i2s_std.h"
+@@ -96,10 +98,47 @@ static esp_lcd_panel_handle_t s_panel;
+ static esp_lcd_panel_io_handle_t s_io;
+ static esp_lcd_touch_handle_t s_tp;
+ static lv_indev_t *s_touch_indev;
++static atomic_bool s_tp_irq;
++static bool s_tp_pressed;
+ static muse_gpio_button_t s_boot;
+ static adc_oneshot_unit_handle_t s_adc;
+ static adc_cali_handle_t s_cali = NULL;
+ 
++/* CST816S fires a brief falling-edge INT pulse on touch updates and sleeps
++ * (NACKing I2C) when idle. In pure IRQ mode, a release pulse coalesced or
++ * missed during a slow LVGL frame leaves esp_lv_adapter stuck at PRESSED
++ * forever. Use the IRQ to wake reads from idle, and poll every LVGL tick
++ * while a finger is down so release is always observed promptly. */
++static void IRAM_ATTR on_touch_irq(esp_lcd_touch_handle_t tp)
++{
++    (void)tp;
++    atomic_store_explicit(&s_tp_irq, true, memory_order_release);
++}
++
++static esp_err_t cst816_touch_read(esp_lcd_touch_handle_t tp,
++                                   esp_lcd_touch_point_data_t *points, uint8_t *count,
++                                   uint8_t max_count, void *user_ctx)
++{
++    (void)user_ctx;
++    bool irq = atomic_exchange_explicit(&s_tp_irq, false, memory_order_acq_rel);
++    if (!irq && !s_tp_pressed) {
++        *count = 0;
++        return ESP_OK;
++    }
++    if (esp_lcd_touch_read_data(tp) != ESP_OK) {
++        s_tp_pressed = false;
++        *count = 0;
++        return ESP_OK;
++    }
++    if (esp_lcd_touch_get_data(tp, points, count, max_count) != ESP_OK) {
++        s_tp_pressed = false;
++        *count = 0;
++        return ESP_OK;
++    }
++    s_tp_pressed = (*count > 0);
++    return ESP_OK;
++}
++
+ /* The ST77916 needs even-aligned update windows over the QSPI command path. */
+ static void round_area(lv_event_t *e)
+ {
+@@ -264,7 +303,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
+     lv_display_add_event_cb(disp, round_area, LV_EVENT_INVALIDATE_AREA, NULL);
+ 
+     esp_lcd_panel_io_handle_t tp_io;
+-    const esp_lcd_panel_io_i2c_config_t tp_io_cfg = ESP_LCD_TOUCH_IO_I2C_CST816S_CONFIG();
++    esp_lcd_panel_io_i2c_config_t tp_io_cfg = ESP_LCD_TOUCH_IO_I2C_CST816S_CONFIG();
++    tp_io_cfg.scl_speed_hz = 400000;
+     if (esp_lcd_new_panel_io_i2c(s_i2c, &tp_io_cfg, &tp_io) != ESP_OK) {
+         ESP_LOGE(TAG, "touch io");
+         return NULL;
+@@ -274,6 +314,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
+         .y_max = LCD_RES,
+         .rst_gpio_num = -1,   /* driven through the TCA9554 in init() */
+         .int_gpio_num = TOUCH_INT,
++        .interrupt_callback = on_touch_irq,
+         .flags = {
+             .swap_xy = 0,
+             .mirror_x = 0,
+@@ -284,7 +325,11 @@ static lv_display_t *display_start(lv_indev_t **touch)
+         ESP_LOGE(TAG, "cst816");
+         return NULL;
+     }
+-    const esp_lv_adapter_touch_config_t tp_lvgl_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
++    /* Let esp_lv_adapter call cst816_touch_read every LVGL tick instead of
++     * gating reads solely on its binary IRQ semaphore (which misses releases). */
++    s_tp->config.int_gpio_num = GPIO_NUM_NC;
++    esp_lv_adapter_touch_config_t tp_lvgl_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
++    tp_lvgl_cfg.callbacks.custom_touch_read = cst816_touch_read;
+     *touch = esp_lv_adapter_register_touch(&tp_lvgl_cfg);
+     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
+         return NULL;
+@@ -430,8 +475,8 @@ static unsigned poll_buttons(void)
+     } else if (pressed && tp_down && tp_on_face && !tp_talking) {
+         tp_real = tp_real && muse_touch_real();
+         /* Still held on the face: start talking once the hold threshold passes. */
+-        if (muse_ui_volume_swiping()) {
+-            tp_on_face = false;   /* a volume drag owns this touch */
++        if (lv_indev_get_scroll_obj(s_touch_indev) || muse_ui_volume_swiping() || !muse_ui_face_active()) {
++            tp_on_face = false;   /* a scroll or volume drag owns this touch */
+         } else if ((xTaskGetTickCount() - tp_press_tick) >= pdMS_TO_TICKS(TOUCH_HOLD_MS)) {
+             /* An injected touch (the console's or the Nordic UART's !IN press=) stays injected: never the gadget's
+              * own talk press, which opens a client's start_mic and confirms. It talks through the UI's path, where
 diff --git a/esp32/components/muse/muse_audio.c b/esp32/components/muse/muse_audio.c
 index 5f3e699435d1fa8499c6870d766a72b661040aca..c0a5f81d0bc94be95fb179aa97fa7c49f133ba7e 100644
 --- a/esp32/components/muse/muse_audio.c
@@ -112,10 +279,558 @@ index 5f3e699435d1fa8499c6870d766a72b661040aca..c0a5f81d0bc94be95fb179aa97fa7c49
  float muse_audio_dbfs(const int16_t *mono, size_t frames)
  {
      if (!frames) {
+diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
+index 7d59c6a8cdfd5b4aa80314aee4b13d8eddb1b0f6..015929d445ad01de54b97fa0f57ccaa47b8f3ea0 100644
+--- a/esp32/components/muse/muse_chat_session.cpp
++++ b/esp32/components/muse/muse_chat_session.cpp
+@@ -3214,7 +3214,10 @@ static void handle(const cmd_t &cmd)
+             turn_fail("CANCELLED");
+         }
+         break;
+-    case CMD_WAKE:   /* only ends hatch_task's resting wait */
++    case CMD_WAKE:   /* ends hatch_task's resting wait and re-warms an idle-closed session */
++        if (!s_connected && s_auto_next_us == INT64_MAX) {
++            s_auto_next_us = 0;
++        }
+         break;
+ #if CONFIG_MUSE_PHOTO_NOTES
+     case CMD_PHOTO:
+diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
+index b25baa5f0c00672219dd999948a55b40d28c7c86..e31e090c0865359f7a7cb308e3088290d2369593 100644
+--- a/esp32/components/muse/muse_input.c
++++ b/esp32/components/muse/muse_input.c
+@@ -1211,8 +1211,12 @@ static bool update_wifi_nap(TickType_t now, bool paused)
+         s_nap_now = false;
+         muse_state_set_as_if_battery(false);
+     }
++#if CONFIG_MUSE_DISABLE_WIFI_NAP
++    bool nap = paused && !muse_voice_notes_waiting() && s_nap_now;
++#else
+     bool nap = paused && !muse_voice_notes_waiting()
+                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
++#endif
+     if (nap != napping) {
+         napping = nap;
+         ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
+diff --git a/esp32/components/muse/muse_lang.c b/esp32/components/muse/muse_lang.c
+index 73719f53363bb04db94c0c144213f4a131d0d79a..f2174fa162d6ff968cc90a76220657875402f745 100644
+--- a/esp32/components/muse/muse_lang.c
++++ b/esp32/components/muse/muse_lang.c
+@@ -40,7 +40,7 @@ typedef struct {
+     const char *en, *text;
+ } muse_lang_entry_t;
+ 
+-#if CONFIG_MUSE_UI_LANG_VI || CONFIG_MUSE_UI_LANG_PT_BR
++#if CONFIG_MUSE_UI_LANG_VI || CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_ZH
+ #if CONFIG_MUSE_UI_LANG_VI
+ /* Short names, in sentence case like the English: they head the
+  * screen. A turn's listening, thinking and speaking show no name.
+@@ -522,6 +522,356 @@ static const muse_lang_entry_t MENU[] = {
+     { LV_SYMBOL_POWER "  Power off", LV_SYMBOL_POWER "  Desligar" },
+     { "Restart", "Reiniciar" },
+ };
++
++#elif CONFIG_MUSE_UI_LANG_ZH
++/* Simplified Chinese UI strings (reusing built-in CONFIG_MUSE_CJK_FONT). */
++static const muse_lang_entry_t STATUS[] = {
++    { "Waking up", "正在启动" },
++    { "READY", "就绪" },
++    { "Ready", "就绪" },
++    { "Error", "错误" },
++    { "Goodbye", "再见" },
++    { "Wi-Fi off", "Wi-Fi 已关" },
++    { "Set up Wi-Fi", "请配网" },
++    { "No Wi-Fi", "无 Wi-Fi" },
++    { "Reconnecting", "重连中" },
++    { "Connecting", "连接中" },
++    { "Can't reach Muse", "无法连接 Muse" },
++    { "USB power", "USB 供电" },
++    { "Charging %d%%", "充电 %d%%" },
++    { "Battery %d%%", "电量 %d%%" },
++};
++
++static const muse_lang_entry_t MESSAGES[] = {
++    /* The voice path */
++    { "Waking up...", "正在启动..." },
++    { "LISTENING...", "正在聆听..." },
++    { "Recording...", "正在录音..." },
++    { "LISTENING %.1fs", "聆听 %.1fs" },
++    { "Recording %.1fs", "录音 %.1fs" },
++    { "Sending voice note", "正在发送语音" },
++    { "Note sent, waiting for Muse", "已发送，等待回复" },
++    { "Hold to talk", "请长按说话" },
++    { "Record a longer note", "请多说一点" },
++    { "Microphone error, try again", "麦克风出错，请重试" },
++    { "SET UP MUSE FIRST", "请先配对 Muse" },
++    { "Set up Muse first", "请先配对 Muse" },
++    { "Not now", "暂不" },
++    { "No Wi-Fi", "无 Wi-Fi" },
++    { "Audio didn't start", "音频启动失败" },
++    { "Muse has an answer", "Muse 已回复" },
++    { "No reply yet", "暂无回复" },
++    { "One moment...", "请稍候..." },
++    { "Input lost, press again", "输入中断，请重试" },
++    { "Mic buffer full, release and retry", "录音已满，请松手重试" },
++    { "Reply missed, hold to try again", "回复丢失，请长按重试" },
++    /* Notes saved to send later */
++    { "Couldn't save the note", "语音保存失败" },
++    { "Saved, will try again", "已保存，稍后重试" },
++    { "Saved, sends when online", "已保存，联网后发送" },
++    { "Sending saved note", "正在发送暂存语音" },
++    { "Saved note sent", "暂存语音已发送" },
++    { "COULDN'T SEND A SAVED NOTE", "暂存语音发送失败" },
++    { "Saved note: will try again", "暂存语音：稍后重试" },
++    { "Notes still waiting to send", "仍有语音等待发送" },
++    { "MAY HAVE SENT - SEE MUSE APP", "可能已发送，请看 App" },
++    /* A turn that failed */
++    { "CAN'T REACH MUSE", "无法连接 Muse" },
++    { "Can't reach Muse", "无法连接 Muse" },
++    { "MUSE NOT SET UP", "Muse 未配对" },
++    { "LOST CONNECTION TO MUSE", "与 Muse 连接断开" },
++    { "NO REPLY FROM MUSE", "Muse 未回复" },
++    { "DIDN'T CATCH THAT", "没听清，请再说一次" },
++    { "Didn't catch that", "没听清，请再说一次" },
++    { "MUSE STOPPED LISTENING", "Muse 已停止聆听" },
++    { "MUSE COULDN'T LISTEN", "Muse 无法聆听" },
++    { "MUSE DIDN'T TAKE IT", "Muse 未接收语音" },
++    { "INTERRUPTED", "已中断" },
++    { "CANCELLED", "已取消" },
++    { "SETTINGS CHANGED", "设置已更改" },
++    { "REPLY TOO LONG", "回复过长" },
++    { "REPLY TOO LONG: SEE MUSE APP", "回复过长，请看 App" },
++    { "REPLY BUFFER LIMIT - TRY AGAIN", "回复缓存满，请重试" },
++    { "MUSE REPLY ACCESS DENIED (403)", "Muse 拒绝访问 (403)" },
++    { "MUSE REPLY AUTH REQUIRED (401)", "Muse 需要登录 (401)" },
++    { "CAN'T SUBSCRIBE TO MUSE", "无法订阅 Muse 消息" },
++    { "CAN'T KEEP UP", "处理不过来" },
++    { "OUT OF MEMORY", "内存不足" },
++    /* Live calls */
++    { "Connecting to Muse...", "正在连接 Muse..." },
++    { "Hanging up...", "正在挂断..." },
++    { "Hold yellow to talk", "按住黄键说话" },
++    { "In a call, press to hang up", "通话中，按一下挂断" },
++    /* Buttons and power */
++    { "Speaker on", "扬声器已开" },
++    { "Speaker off", "扬声器已关" },
++    { "Hold to mute", "长按静音" },
++    { "Hold to unmute", "长按取消静音" },
++    { "Hold to power off", "长按关机" },
++    { "Goodbye!", "再见！" },
++    { "Couldn't power off", "无法关机" },
++    { "Phone setup on", "手机配网已开" },
++    { "Phone setup: %s", "手机配网：%s" },
++    { "Phone setup off", "手机配网已关" },
++    { "Resetting...", "正在重置..." },
++    { "RESTARTING...", "正在重启..." },
++};
++
++static const muse_lang_entry_t MENU[] = {
++    /* Rows */
++    { "Volume", "音量" },
++    { "Speaker", "扬声器" },
++    { "Brightness", "亮度" },
++    { "Mic gain", "麦克风增益" },
++    { "Auto-sleep", "自动休眠" },
++    { "Text size", "字体大小" },
++    { "Phone setup", "手机配网" },
++    { "Status", "状态" },
++    { "Battery", "电池" },
++    { "Reset pairing", "重置配对" },
++    { "Screen off", "息屏" },
++    { "Power off", "关机" },
++    { "Close menu", "关闭菜单" },
++    /* Actions */
++    { "Change", "修改" },
++    { "Toggle", "切换" },
++    { "Open", "打开" },
++    { "Select", "选择" },
++    { "Close", "关闭" },
++    { "Back", "返回" },
++    { "Reset", "重置" },
++    { "Cancel", "取消" },
++    { "Esc Back", "Esc 返回" },
++    { "Esc Cancel", "Esc 取消" },
++    { LV_SYMBOL_DOWN " Down", LV_SYMBOL_DOWN " 下移" },
++    { "Down " LV_SYMBOL_RIGHT, "下移 " LV_SYMBOL_RIGHT },
++    /* Values */
++    { "On", "开" },
++    { "Off", "关" },
++    { "Not set", "未设置" },
++    { "Joining", "正在加入" },
++    { "Failed", "失败" },
++    { "Not found", "未找到" },
++    { "Never", "永不" },
++    { "30 s", "30 秒" },
++    { "1 min", "1 分钟" },
++    { "2 min", "2 分钟" },
++    { "5 min", "5 分钟" },
++    { "10 min", "10 分钟" },
++    { "Small", "小" },
++    { "Medium", "中" },
++    { "Large", "大" },
++    { "Extra small", "特小" },
++    { "Extra large", "特大" },
++    { "Custom", "自定义" },
++    /* Titles */
++    { "MENU", "菜单" },
++    { "MENU  ^v Move  <> Change", "菜单  ^v 移动  <> 修改" },
++    /* Pages */
++    { "Wi-Fi %s\nIP    %s\nLink  %s\nMuse  %s\nPhone %s\nPower %s\nVer   %s",
++      "Wi-Fi %s\nIP    %s\n连接  %s\nMuse  %s\n手机  %s\n电源  %s\n版本  %s" },
++    { "off", "关" },
++    { "offline", "离线" },
++    { "Connected", "已连接" },
++    { "Starting", "启动中" },
++    { "Ready to pair", "等待配对" },
++    { "App connected", "App 已连接" },
++    { "Confirm pairing", "请确认配对" },
++    { "Connecting", "连接中" },
++    { "Online", "在线" },
++    { "Offline", "离线" },
++    { "Error", "错误" },
++    { "Not set up", "未配置" },
++    { "Saved", "已保存" },
++    { "Can't connect", "无法连接" },
++    { "Unplug USB to\nmeasure how\nlong the\nbattery lasts.", "拔掉 USB 后\n开始统计\n电池续航。" },
++    { "%s %s\nBatt  %d>%d%%\nRate  %s\nFull  %s\nOff   %s\nSleep %s\nWakes %s\nBusy  %s",
++      "%s %s\n电量  %d>%d%%\n耗电  %s\n满电  %s\n息屏  %s\n休眠  %s\n唤醒  %s\n忙碌  %s" },
++    { "On batt", "电池供电" },
++    { "Last run", "上次续航" },
++    { "Turn Muse off?\n\nPress the %s button to turn it back on.", "确定关机？\n\n按 %s 键可重新开机。" },
++    { "Forget Wi-Fi and the Muse app pairing, then restart?", "忘记 Wi-Fi 和 Muse 配对并重启？" },
++    /* Pairing card */
++    { "Pairing code", "配对码" },
++    { "Enter on phone", "请在手机输入" },
++    { "Enter it on your phone", "请在手机上输入配对码" },
++    { "Press", "按下" },
++    { "Press button", "请按键" },
++    { "%s button", "%s 键" },
++    { "Press the %s button", "请按 %s 键" },
++    { "Muse app", "Muse App" },
++    { "Pair with Muse", "与 Muse 配对" },
++    { "Confirm", "确认" },
++    { "Tap Confirm to pair", "点击确认完成配对" },
++    /* Latest reply page */
++    { "LATEST REPLY", "最近回复" },
++    { "No reply yet", "暂无回复" },
++    { "New reply", "新回复" },
++    { "Latest reply unavailable", "无法显示最近回复" },
++    /* Touch settings pages (muse_settings_ui.c) */
++    { "Settings", "设置" },
++    { "Run apps", "运行应用" },
++    { "Apps", "应用" },
++    { "Wi-Fi", "Wi-Fi" },
++    { "Muse", "Muse" },
++    { "Bluetooth", "蓝牙" },
++    { "Screen", "屏幕" },
++    { "Display", "显示" },
++    { "Sound", "声音" },
++    { "Sleep", "休眠" },
++    { "Watch face", "表盘" },
++    { "Pixel Muse", "像素小人" },
++    { "My Muse", "我的 Muse" },
++    { "Size", "尺寸" },
++    { "About", "关于" },
++    { "Passcode", "锁屏密码" },
++    { "Turn passcode on", "开启密码" },
++    { "Change passcode", "修改密码" },
++    { "Lock", "自动锁定" },
++    { "Developer", "开发者" },
++    { "Developer mode", "开发者模式" },
++    { "Developer mode on", "开发者模式已开" },
++    { "Tests", "硬件测试" },
++    { "No tests on this board.", "当前板子无测试项。" },
++    { "Appearance", "外观" },
++    { "APPEARANCE", "外观" },
++    { "Theme", "主题" },
++    { "Avatar", "形象" },
++    { "AVATAR", "形象" },
++    { "Source", "来源" },
++    { "Refresh now", "立即刷新" },
++    { "Clear saved avatar", "清除已存形象" },
++    { "Talk", "语音交互" },
++    { "Wake word", "唤醒词" },
++    { "Vibration", "震动" },
++    { "Vibrate to talk", "按键震动提示" },
++    { "Live call", "实时通话" },
++    { "Screen timeout", "自动息屏" },
++    { "Sleep when charged", "充满后休眠" },
++    { "Lift to wake", "抬腕亮屏" },
++    { "Face-down quiet", "倒扣静音" },
++    { "Model", "型号" },
++    { "ID", "设备 ID" },
++    { "FW", "固件版本" },
++    { "Free memory", "可用内存" },
++    { "Last reset", "上次重启" },
++    { "Up", "已运行" },
++    { "Set by phone", "手机调音量" },
++    { "Set by bench", "串口调音量" },
++    { "Phone camera", "手机相机" },
++    { "Not nearby", "不在附近" },
++    { "Mic only", "仅麦克风" },
++    { "No audio", "无音频" },
++    { "Muted", "已静音" },
++    { "Ready", "就绪" },
++    { "No phone", "未连手机" },
++    { "30 seconds", "30 秒" },
++    { "1 minute", "1 分钟" },
++    { "2 minutes", "2 分钟" },
++    { "5 minutes", "5 分钟" },
++    { "Show", "显示" },
++    { "Hide", "隐藏" },
++    { "Password", "密码" },
++    { "Empty if it's open", "开放网络请留空" },
++    { "Other network", "其他网络" },
++    { "Network name", "网络名称" },
++    { "Saved networks", "已保存网络" },
++    { "Tap to forget", "点击忘记" },
++    { "Hidden", "隐藏网络" },
++    { "saved", "已存" },
++    { "secured", "加密" },
++    { "open", "开放" },
++    { "saved  ", "已存  " },
++    { "open  ", "开放  " },
++    { "No networks found", "未找到网络" },
++    { "WI-FI", "WI-FI" },
++    { LV_SYMBOL_REFRESH "  Scan for networks", LV_SYMBOL_REFRESH "  扫描网络" },
++    { "Other network...", "其他网络..." },
++    { "MAC address", "MAC 地址" },
++    { "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.", "最多记住 8 个网络并自动连接信号最强的。双击已存网络可忘记。" },
++    { "Wi-Fi is off", "Wi-Fi 已关闭" },
++    { "No saved networks. Scan and pick one.", "暂无已保存网络，请扫描选择。" },
++    { "Joining %s\n%s", "正在连接 %s\n%s" },
++    { "Connected to %s\n%s", "已连接 %s\n%s" },
++    { "Connected to %s\n%s  -  %d dBm", "已连接 %s\n%s  -  %d dBm" },
++    { "No saved network nearby\nLooking again within a minute", "附近无已保存网络\n1 分钟内重新搜索" },
++    { "Couldn't join %s\n%s", "无法连接 %s\n%s" },
++    { "Scanning...", "扫描中..." },
++    { "PROXY", "代理" },
++    { "Configure Proxy", "配置代理" },
++    { "Port", "端口" },
++    { "Username", "用户名" },
++    { "Save", "保存" },
++    { "Proxy server", "代理服务器" },
++    { "Host name or IP", "主机名或 IP" },
++    { "Proxy port", "代理端口" },
++    { "Proxy username", "代理用户名" },
++    { "Proxy password", "代理密码" },
++    { "Invalid; select mode", "无效，请选择模式" },
++    { "Check server, port and authentication", "请检查服务器、端口和认证信息" },
++    { "Saving...", "保存中..." },
++    { "Save failed; try again", "保存失败，请重试" },
++    { "Busy or network forgotten; try again", "系统忙或网络已忘，请重试" },
++    { "Cloud connections use this network's proxy. Local traffic stays direct.", "云端连接走此网络代理，局域网流量直连。" },
++    { "SDK token", "SDK 令牌" },
++    { "Empty keeps the current one; a new one restarts", "留空保持当前，填新值将重启" },
++    { "Muse server", "Muse 服务器" },
++    { "Empty for the default", "留空使用默认" },
++    { "VM ID", "VM ID" },
++    { "Optional", "可选" },
++    { "Device token", "设备令牌" },
++    { "Empty keeps the current one", "留空保持当前" },
++    { "Resetting...", "重置中..." },
++    { "Tap again to reset", "再点一次确认重置" },
++    { "Tap again", "再点一次确认" },
++    { "Tap again to restart", "再点一次确认重启" },
++    { "Restarting...", "正在重启..." },
++    { "MUSE", "MUSE" },
++    { "Server", "服务器" },
++    { "Test connection", "测试连接" },
++    { "not paired", "未配对" },
++    { "paired", "已配对" },
++    { "paired with another SDK token, pair again to use this one", "已绑定其他 SDK 令牌，请重新配对" },
++    { "Muse app: %s\n%s", "Muse App：%s\n%s" },
++    { "Set here", "本机已设" },
++    { "Set", "已设置" },
++    { "Not a token", "令牌格式无效" },
++    { "Not allowed", "不允许" },
++    { "Not saved", "未保存" },
++    { "Forget paired phones", "忘记已配对手机" },
++    { "Visible as %s", "蓝牙名称：%s" },
++    { "Phone connected\n%s", "已连手机\n%s" },
++    { "Paired", "已配对" },
++    { "Waiting for pairing", "等待配对" },
++    { "Voice notes", "语音消息模式" },
++    { "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.", "关：按住黄键实时对讲，蓝键挂断。开：按住黄键发语音消息。下次通话生效。" },
++    { "Mic level", "麦克风电平" },
++    { "Talk at arm's length: the bar should reach green (-30 to -15 dBFS) without going orange.", "正常距离说话时，音量条应在绿色区间（-30 至 -15 dBFS），不要变橙。" },
++    { LV_SYMBOL_EYE_CLOSE "  Sleep now", LV_SYMBOL_EYE_CLOSE "  立即息屏" },
++    { "Used", "已用电量" },
++    { "A full charge", "满电预估" },
++    { "Chip asleep", "浅睡占比" },
++    { "Wakes", "唤醒次数" },
++    { "CPU busy", "CPU 忙碌" },
++    { LV_SYMBOL_REFRESH "  Start over", LV_SYMBOL_REFRESH "  重新统计" },
++    { "Measures from unplugging USB until it's plugged back in. The gauge moves in 1% steps, so give it a few hours. Chip asleep is time in light sleep; CPU busy is time a core was running a task.", "从拔掉 USB 到再次插入期间统计续航，电量按 1% 步进，请使用几小时查看。" },
++    { "%d h %d min", "%d 小时 %d 分" },
++    { "%d min", "%d 分钟" },
++    { "No battery", "无电池" },
++    { "Unplug USB to start measuring.", "拔掉 USB 后开始统计续航。" },
++    { "On battery for %s", "已用电池 %s" },
++    { "Last run: %s on battery", "上次续航：%s" },
++    { "None", "无" },
++    { "lasts ~%d h", "约可用 %d 小时" },
++    { "measuring", "统计中" },
++    { "%d%% so far", "已消耗 %d%%" },
++    { "Also kept awake by: %s", "其他唤醒源：%s" },
++    { LV_SYMBOL_POWER "  Power off", LV_SYMBOL_POWER "  关机" },
++    { "Restart", "重启" },
++    { "On USB the screen times out as on battery. Tap the screen, press a button or plug in USB to wake.", "插电时也会按设定自动息屏。轻触屏幕或按键可唤醒。" },
++    { "When on, Muse is visible to phones nearby. Set up Wi-Fi and your Muse account in the Muse app, or open tools/muse/ble_setup.html in Chrome, connect, and enter the code Muse shows to pair. Once set up, it takes Wi-Fi and account changes for 10 min after you turn it on.", "开启后附近手机可发现本机，请在 Muse App 中配网和配对。配对后开启 10 分钟内可改网络或账号。" },
++    { "Pair with the Muse app to use your account; a device token here overrides it, and a long one is easier to send over Bluetooth. The VM ID picks one of your VMs. The SDK token is from gadgets.muse.ai; one set here replaces the firmware's. It shows as its length and the start of its SHA-256, never any of it. Reset pairing is on the Bluetooth page.", "通过 Muse App 配对绑定账号；也可在此手动填设备令牌、VM ID 或 SDK 令牌。重置配对在蓝牙页。" },
++};
+ #endif /* language tables */
+ 
+ static const char *lookup(const muse_lang_entry_t *t, size_t n, const char *en)
+@@ -550,9 +900,53 @@ const char *muse_lang_menu(const char *en)
+ }
+ 
+ /* LVGL's Montserrat has ASCII and its symbols; fonts/muse_font_vi_<px>.c has
+- * Montserrat's Vietnamese letters at the same size and baseline, and
++ * Montserrat's Vietnamese letters at the same size and baseline,
+  * fonts/muse_font_pt_<px>.c its Portuguese ones (with 16 px for the touch
+- * settings pages). */
++ * settings pages), and Simplified Chinese reuses the built-in CJK font. */
++#if !CONFIG_MUSE_UI_FREEINK
++#if CONFIG_MUSE_LATIN_FONT
++LV_FONT_DECLARE(muse_font_latin_16)
++#endif
++#if CONFIG_MUSE_CJK_FONT_NOTO
++LV_FONT_DECLARE(muse_font_cjk_noto_16)
++#define LABEL_CJK_FONT muse_font_cjk_noto_16
++#elif CONFIG_MUSE_CJK_FONT
++LV_FONT_DECLARE(muse_font_cjk_16)
++#define LABEL_CJK_FONT muse_font_cjk_16
++#endif
++#endif
++
++#if CONFIG_MUSE_UI_LANG_ZH
++#if !CONFIG_MUSE_UI_FREEINK
++const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
++{
++#if CONFIG_MUSE_CJK_FONT
++    static const lv_font_t *const BASES[] = {
++#if LV_FONT_MONTSERRAT_12
++        &lv_font_montserrat_12,
++#endif
++        &lv_font_montserrat_14,
++#if LV_FONT_MONTSERRAT_16
++        &lv_font_montserrat_16,
++#endif
++        &lv_font_montserrat_20,
++        &lv_font_montserrat_28,
++    };
++    static lv_font_t copies[sizeof(BASES) / sizeof(BASES[0])];
++    for (size_t i = 0; i < sizeof(BASES) / sizeof(BASES[0]); i++) {
++        if (font == BASES[i]) {
++            if (!copies[i].get_glyph_dsc) {
++                copies[i] = *font;
++                copies[i].fallback = &LABEL_CJK_FONT;
++            }
++            return &copies[i];
++        }
++    }
++#endif
++    return font;
++}
++#endif
++#else
+ #if CONFIG_MUSE_UI_LANG_VI
+ #define LANG_FONT(px) muse_font_vi_##px
+ #else
+@@ -596,6 +990,7 @@ const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
+     }
+     return font;
+ }
++#endif
+ #else
+ const char *muse_lang_status(const char *en)
+ {
+@@ -621,6 +1016,7 @@ const lv_font_t *muse_lang_montserrat(const lv_font_t *font)
+ #endif
+ 
+ #if !CONFIG_MUSE_UI_FREEINK
++#if !(CONFIG_MUSE_UI_LANG_VI || CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_ZH)
+ #if CONFIG_MUSE_LATIN_FONT
+ LV_FONT_DECLARE(muse_font_latin_16)
+ #endif
+@@ -632,6 +1028,7 @@ LV_FONT_DECLARE(muse_font_cjk_noto_16)
+ LV_FONT_DECLARE(muse_font_cjk_16)
+ #define LABEL_CJK_FONT muse_font_cjk_16
+ #endif
++#endif
+ 
+ const lv_font_t *muse_lang_label_font(const char *text, const lv_font_t *plain)
+ {
+@@ -695,6 +1092,8 @@ bool muse_lang_showable(const char *text)
+         }
+     }
+     return accented;
++#elif CONFIG_MUSE_UI_LANG_ZH && CONFIG_MUSE_CJK_FONT
++    return muse_text_has_cjk(text);
+ #else
+     (void)text;
+     return false;
 diff --git a/esp32/components/muse/muse_settings_ui.c b/esp32/components/muse/muse_settings_ui.c
-index b5a9d44b9ffbc9a0732e9a4cb21818d38a903016..f8fb08cf3bce2390b85e85c3525a35684a49fd85 100644
+index b5a9d44b9ffbc9a0732e9a4cb21818d38a903016..2716e164e21527c9f4c2f6caa64b5fe9149c15eb 100644
 --- a/esp32/components/muse/muse_settings_ui.c
 +++ b/esp32/components/muse/muse_settings_ui.c
+@@ -194,7 +194,7 @@ static void scale_geometry(void)
+      * values (back arrow, check marks, Wi-Fi, refresh, charge) come from
+      * LVGL's built-in Montserrat, which carries them. */
+     static lv_font_t title_fb, label_fb, value_fb;
+-    const lv_font_t *sym = sh >= 400 ? &lv_font_montserrat_20 : &lv_font_montserrat_16;
++    const lv_font_t *sym = muse_lang_montserrat(sh >= 400 ? &lv_font_montserrat_20 : &lv_font_montserrat_16);
+     title_fb = *type->title;
+     label_fb = *type->label;
+     value_fb = *type->value;
+@@ -344,9 +344,9 @@ static lv_obj_t *s_text_back;
+ 
+ /* ---------- building blocks ---------- */
+ 
+-/* Screen text in Brazilian Portuguese (muse_lang.c); the other languages
+- * keep these pages in English. */
+-#if CONFIG_MUSE_UI_LANG_PT_BR
++/* Screen text in Brazilian Portuguese or Simplified Chinese (muse_lang.c);
++ * the other languages keep these pages in English. */
++#if CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_ZH
+ #define T(en) muse_lang_menu(en)
+ #else
+ #define T(en) (en)
+@@ -364,8 +364,8 @@ static bool wide_layout(void)
+ 
+ static const lv_font_t *settings_font(const lv_font_t *font)
+ {
+-#if CONFIG_MUSE_UI_LANG_PT_BR
+-    /* unscii has no accented letters: Montserrat 16 with the Portuguese ones. */
++#if CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_ZH
++    /* unscii has no accented or CJK letters: Montserrat 16 with language fallback. */
+     if (font == &lv_font_unscii_16) {
+         font = &lv_font_montserrat_16;
+     }
+@@ -385,9 +385,9 @@ static const lv_font_t *settings_font(const lv_font_t *font)
+ /* A label's font with the screen language's letters, at the size given. */
+ static const lv_font_t *lang_font(const lv_font_t *font)
+ {
+-#if CONFIG_MUSE_UI_LANG_PT_BR
++#if CONFIG_MUSE_UI_LANG_PT_BR || CONFIG_MUSE_UI_LANG_ZH
+     if (font == &lv_font_unscii_16) {
+-        font = &lv_font_montserrat_16;   /* unscii has no accented letters */
++        font = &lv_font_montserrat_16;   /* unscii has no accented or CJK letters */
+     }
+ #endif
+     return muse_lang_montserrat(font);
+@@ -497,8 +497,8 @@ static lv_obj_t *page(lv_obj_t *tile, const char *title, bool back, lv_obj_t **l
+     lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
+     catch_swipes(p);
+ 
+-    char text[48];
+-    snprintf(text, sizeof(text), "%s%s", back ? LV_SYMBOL_LEFT " " : "", title);
++    char text[64];
++    snprintf(text, sizeof(text), "%s%s", back ? LV_SYMBOL_LEFT " " : "", T(title));
+     lv_obj_t *hit = lv_obj_create(p);
+     lv_obj_remove_style_all(hit);
+     lv_obj_set_size(hit, LV_SIZE_CONTENT, 44);
 @@ -1409,7 +1409,8 @@ static void proxy_port_done(const char *text) {
  static void on_proxy_mode(lv_event_t *e) {
      (void)e;
@@ -136,6 +851,142 @@ index b5a9d44b9ffbc9a0732e9a4cb21818d38a903016..f8fb08cf3bce2390b85e85c3525a3568
      char port[6];
      snprintf(port, sizeof(port), "%u", s_proxy_edit.port);
      set_text(s_proxy_mode, mode);
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index d3050f35776f725f99adb1e79181fd39098f8a41..5a5b5ca91906feacbba531a03c1df991cf7d067e 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -584,16 +584,17 @@ static lv_obj_t *s_face_bg;
+ #endif
+ static lv_image_dsc_t s_face_bg_dsc FACE_BG_PSRAM;
+ static uint16_t *s_face_bg_buf;
++static uint16_t *s_face_bg_dim_buf;  /* pre-dimmed RGB565 copy in PSRAM for fast opaque reply backdrop */
+ /* The next picture: 0 nothing new, FACE_BG_NONE back to Pixel Muse, else
+  * the pixels (muse_ui_face_bg_set, any task; taken by the frame tick). */
+ #define FACE_BG_NONE ((uintptr_t)1)
+ static atomic_uintptr_t s_face_bg_next;
+-static bool s_face_bg_reply;   /* a reply's page holds the face: Pixel Muse and plain black for it */
++static bool s_face_bg_reply;   /* a reply's page holds the face: dim the avatar behind the reply */
+ 
+ /* The avatar face is drawn now (LVGL task). */
+ static bool face_bg_up(void)
+ {
+-    return s_face_bg_buf && !s_face_bg_reply;
++    return s_face_bg_buf != NULL;
+ }
+ 
+ static void face_bg_visibility(void)
+@@ -603,6 +604,21 @@ static void face_bg_visibility(void)
+     }
+     bool up = face_bg_up();
+     lv_obj_set_flag(s_face_bg, LV_OBJ_FLAG_HIDDEN, !up);
++    if (up) {
++        /* Prefer swapping to the pre-dimmed PSRAM copy at LV_OPA_COVER so LVGL
++         * never software-blends 360x360 pixels per frame while thinking/speaking. */
++        const uint8_t *want = (const uint8_t *)((s_face_bg_reply && s_face_bg_dim_buf)
++                                                ? s_face_bg_dim_buf : s_face_bg_buf);
++        lv_opa_t want_opa = (s_face_bg_reply && !s_face_bg_dim_buf) ? 115 : LV_OPA_COVER;
++        if (s_face_bg_dsc.data != want) {
++            s_face_bg_dsc.data = want;
++            lv_image_cache_drop(&s_face_bg_dsc);
++            lv_obj_invalidate(s_face_bg);
++        }
++        if (lv_obj_get_style_image_opa(s_face_bg, 0) != want_opa) {
++            lv_obj_set_style_image_opa(s_face_bg, want_opa, 0);
++        }
++    }
+     lv_obj_set_flag(s_canvas, LV_OBJ_FLAG_HIDDEN, up);   /* the avatar is the face: no Pixel Muse */
+ }
+ 
+@@ -1074,6 +1090,9 @@ LV_FONT_DECLARE(muse_font_cjk_noto_16)
+ #elif CONFIG_MUSE_CJK_FONT
+ LV_FONT_DECLARE(muse_font_cjk_16)
+ #define CJK_FONT muse_font_cjk_16
++#if CONFIG_MUSE_CJK_FONT_SD
++#include "fonts/muse_font_cjk_sd.h"
++#endif
+ #endif
+ #if CONFIG_MUSE_LATIN_FONT
+ LV_FONT_DECLARE(muse_font_latin_16)
+@@ -2350,27 +2369,45 @@ static void face_bg_sync(void)
+     }
+     uint16_t *next = v == FACE_BG_NONE ? NULL : (uint16_t *)v;
+     uint16_t *old = s_face_bg_buf;
++    uint16_t *old_dim = s_face_bg_dim_buf;
+     if (next) {
++        size_t px_count = (size_t)s_w * (size_t)s_h;
++        size_t bytes = px_count * sizeof(uint16_t);
++        uint16_t *dim = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++        if (dim) {
++            for (size_t i = 0; i < px_count; i++) {
++                uint16_t p = next[i];
++                uint32_t r = (((uint32_t)(p >> 11) & 0x1Fu) * 115u) >> 8;
++                uint32_t g = (((uint32_t)(p >> 5) & 0x3Fu) * 115u) >> 8;
++                uint32_t b = (((uint32_t)p & 0x1Fu) * 115u) >> 8;
++                dim[i] = (uint16_t)((r << 11) | (g << 5) | b);
++            }
++        }
+         s_face_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+         s_face_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+         s_face_bg_dsc.header.w = s_w;
+         s_face_bg_dsc.header.h = s_h;
+         s_face_bg_dsc.header.stride = s_w * sizeof(uint16_t);
+-        s_face_bg_dsc.data_size = (size_t)s_w * s_h * sizeof(uint16_t);
+-        s_face_bg_dsc.data = (const uint8_t *)next;
++        s_face_bg_dsc.data_size = bytes;
++        s_face_bg_dsc.data = (const uint8_t *)((s_face_bg_reply && dim) ? dim : next);
+         lv_image_set_src(s_face_bg, NULL);
+         lv_image_cache_drop(&s_face_bg_dsc);   /* the same descriptor, new pixels: nothing cached of the old */
+         lv_image_set_src(s_face_bg, &s_face_bg_dsc);
+         s_face_bg_buf = next;
++        s_face_bg_dim_buf = dim;
+     } else {
+         lv_image_set_src(s_face_bg, NULL);
+         s_face_bg_buf = NULL;
++        s_face_bg_dim_buf = NULL;
+     }
+     face_bg_visibility();
+     lv_obj_invalidate(lv_obj_get_parent(s_face_bg));   /* the face (s_face exists only on touch boards) */
+     if (old && old != next) {
+         heap_caps_free(old);
+     }
++    if (old_dim) {
++        heap_caps_free(old_dim);
++    }
+ }
+ 
+ /* The plain picture (muse_ui_face_plain_set): what the calling screen shows
+@@ -3959,17 +3996,18 @@ static void volume_watch(void)
+         return;
+     }
+ #endif
++    const char *by_shown = muse_lang_menu(by);
+     /* The volume card isn't opened over a passcode screen or the locked face
+      * (muse_home_volume_by says no there): the caption line says it. */
+-    if (s_home && !muse_passcode_ui_covering() && muse_home_volume_by(by)) {
++    if (s_home && !muse_passcode_ui_covering() && muse_home_volume_by(by_shown)) {
+         return;
+     }
+     if (muse_board->audio_init) {
+         int v = muse_settings_speaker_on() ? muse_settings_volume() : 0;
+         if (v) {
+-            muse_state_set_caption("%s: %d%%", by, v);
++            muse_state_set_caption("%s: %d%%", by_shown, v);
+         } else {
+-            muse_state_set_caption("%s: muted", by);
++            muse_state_set_caption("%s: %s", by_shown, muse_lang_menu("Muted"));
+         }
+         ESP_LOGI(TAG, "volume %d%% (%s): on the caption line", v, by);
+     }
+@@ -4011,6 +4049,9 @@ static void frame_tick_body(void)
+     notify_sync();
+ #endif
+     face_bg_sync();
++#if CONFIG_MUSE_CJK_FONT_SD
++    muse_cjk_sd_idle_tick();
++#endif
+     volume_hint_sync();
+     s_avatar_up = false;   /* until this frame gets to drawing Muse */
+     float mode_t;
 diff --git a/esp32/components/network_proxy/CMakeLists.txt b/esp32/components/network_proxy/CMakeLists.txt
 index 41abd067757a4d78ab37abcfe6224e0c876947fd..8b28a4a5ff12b5a64289b5c127744435423bdf46 100644
 --- a/esp32/components/network_proxy/CMakeLists.txt
@@ -391,7 +1242,7 @@ index 8ea7608b36ffb17cf634b8cbcf74d25fceca488f..15434f7fa7506f6eef969db365518f3f
      list(APPEND GADGET_SRCS "sensecap_sensors.c")
  endif()
 diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
-index 29c6452bb791f31af7e8334bb70ce001543e32b2..050dd8420e1d9153dced7eca99d4c56a7edcca2c 100644
+index 29c6452bb791f31af7e8334bb70ce001543e32b2..7bbc1fb3095881c208fe62c0de9215818625fafb 100644
 --- a/esp32/main/Kconfig.projbuild
 +++ b/esp32/main/Kconfig.projbuild
 @@ -97,6 +97,15 @@ menu "ESP32 Device SDK"
@@ -410,7 +1261,24 @@ index 29c6452bb791f31af7e8334bb70ce001543e32b2..050dd8420e1d9153dced7eca99d4c56a
      config HOMEHUB_WIFI_SSID
          string "WiFi SSID override (dev iteration)"
          default ""
-@@ -1030,4 +1039,14 @@ config MUSE_GADGET_TEST_BUILD
+@@ -952,6 +961,16 @@ menu "ESP32 Device SDK"
+             Boards with the full UI and PSRAM; the BLE gadget overlays turn
+             it on.
+ 
++    config MUSE_AVATAR_FACE_SD
++        bool "Store avatar face JPEG on microSD (/sola_sd/FACE/avatar.rec)"
++        depends on MUSE_AVATAR_FACE && SOLA_BLE_PROBE
++        default n
++        help
++            Stores the avatar record on microSD instead of the 48 KB NVS
++            partition, raising the JPEG limit from ~15 KB to 128 KB and
++            automatically migrating any existing NVS avatar onto the SD card
++            with automatic recovery if the SD card is removed and reinserted.
++
+     config MUSE_SESSION_IMAGE
+         bool "display.show_image and the Ask Muse for an image test"
+         depends on HOMEHUB_DISPLAY_COMMANDS && HOMEHUB_LED_BACKEND_MUSE && MUSE_GADGET_BLE_SESSION
+@@ -1030,4 +1049,14 @@ config MUSE_GADGET_TEST_BUILD
          the token proof, allows bench streams, and notifies every factory-test press. Muse's
          phone setup service (components/muse/muse_ble.c) works the same in every build.
  
@@ -426,16 +1294,20 @@ index 29c6452bb791f31af7e8334bb70ce001543e32b2..050dd8420e1d9153dced7eca99d4c56a
 +
  endmenu
 diff --git a/esp32/main/app.c b/esp32/main/app.c
-index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf72bdf8ff 100644
+index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..800a08d5725d33182d74ea4c1d1a11695756d15a 100644
 --- a/esp32/main/app.c
 +++ b/esp32/main/app.c
-@@ -69,6 +69,13 @@
+@@ -69,6 +69,17 @@
  #if CONFIG_HOMEHUB_BLE_COMMANDS
  #include "ble_commands.h"
  #endif
 +#if CONFIG_SOLA_BLE_PROBE
 +#include "sola_mi_ble.h"
 +#include "sola_hr_log.h"
++#include "sola_sd.h"
++#if CONFIG_MUSE_CJK_FONT_SD
++#include "fonts/muse_font_cjk_sd.h"
++#endif
 +#if CONFIG_MUSE_ENABLED
 +#include "sola_audio_cmd.h"
 +#endif
@@ -443,7 +1315,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf
  #include "ble_server.h"
  #include "resetup_gap.h"
  #include "helper_task.h"
-@@ -2102,7 +2109,7 @@ static void vm_auth_refresh_task(void *arg) {
+@@ -2102,7 +2113,7 @@ static void vm_auth_refresh_task(void *arg) {
              ESP_LOGI(TAG, "skipping VM credential refresh; another operation is active");
              finish_vm_auth_refresh_task();
              stack_monitor_record(NULL);
@@ -452,7 +1324,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf
              return;
          }
      }
-@@ -2121,7 +2128,7 @@ static void vm_auth_refresh_task(void *arg) {
+@@ -2121,7 +2132,7 @@ static void vm_auth_refresh_task(void *arg) {
      }
      finish_vm_auth_refresh_task();
      stack_monitor_record(NULL);
@@ -461,7 +1333,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf
  }
  
  static void schedule_vm_auth_refresh(void) {
-@@ -2141,7 +2148,9 @@ static void schedule_vm_auth_refresh(void) {
+@@ -2141,7 +2152,9 @@ static void schedule_vm_auth_refresh(void) {
      s_last_vm_auth_refresh_attempt_us = now;
      auth_lock_give();
  
@@ -472,7 +1344,7 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf
          auth_lock_take();
          s_vm_auth_refresh_pending = false;
          auth_lock_give();
-@@ -3728,6 +3737,16 @@ static cJSON *on_ws_command(
+@@ -3728,6 +3741,16 @@ static cJSON *on_ws_command(
          return ble_commands_handle(command, params, request_id, session_generation);
      }
  #endif
@@ -489,18 +1361,25 @@ index 31b725fc2befc3cb666ea847bd6ad664ceafbf18..116ecd7df3f842d1ce2ab4a3ebaedeaf
  #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
      // A BLE-only gadget's VM is the phone's choice (the device session):
      // these go to the account API and the gadget's own TLS session, which
-@@ -5292,6 +5311,10 @@ void app_run(void) {
+@@ -5292,6 +5315,17 @@ void app_run(void) {
      }
      muse_boot_mark("nvs");
      owner_data_resume();   // the last owner's partitions, if a restart or power cut stopped their wipe
 +#if CONFIG_SOLA_BLE_PROBE
++#if CONFIG_MUSE_CJK_FONT_SD
++    static const muse_cjk_sd_ops_t s_cjk_sd_ops = {
++        .acquire = sola_sd_acquire,
++        .release = sola_sd_release,
++    };
++    muse_cjk_sd_set_ops(&s_cjk_sd_ops);
++#endif
 +    sola_mi_ble_init();
 +    sola_hr_log_init();
 +#endif
  #if CONFIG_MUSE_GADGET_BLE_AUDIO
      // A re-provisioning cut short by a power loss left the old setup aside:
      // put it back before anything reads the setup (with its clips).
-@@ -5318,6 +5341,9 @@ void app_run(void) {
+@@ -5318,6 +5352,9 @@ void app_run(void) {
      muse_boot_mark("identity");
  #if CONFIG_MUSE_ENABLED
      muse_glue_storage_ready();
@@ -534,11 +1413,296 @@ index 2833927b2379e6aa15b1e730b128b222d75cda74..7f197d97d36e4f9cb7ec3932762fd1bf
          int rc = ble_gap_unpair(&peers[i]);
          if (rc != 0 && rc != BLE_HS_ENOENT) {
              ESP_LOGE(TAG, "couldn't forget a bonded phone (rc=%d)", rc);
+diff --git a/esp32/main/mg_face.c b/esp32/main/mg_face.c
+index 259cefbce47a32ff0808d8b3cc3fcad2b8b593e3..0ced7532d758fe0d15743439e9e70aed4c389a90 100644
+--- a/esp32/main/mg_face.c
++++ b/esp32/main/mg_face.c
+@@ -55,6 +55,16 @@
+ #if CONFIG_MUSE_VIDEO
+ #include "muse_video.h"
+ #endif
++#if CONFIG_MUSE_AVATAR_FACE_SD
++#include <sys/stat.h>
++#include <unistd.h>
++#include "sola_sd.h"
++#define FACE_SD_DIR     "/FACE"
++#define FACE_SD_REC     "/FACE/avatar.rec"
++#define FACE_SD_TMP     "/FACE/avatar.tmp"
++#define FACE_SD_RETRY_US (10LL * 1000000LL)
++static int64_t s_sd_retry_us;
++#endif
+ 
+ /* "mg" prefixed like mg.session and mg.image: the Nordic UART mirrors it.
+  * Never a byte of the picture, the ETag or the Muse's name: the slot, the
+@@ -218,11 +228,105 @@ static void name_save(const char *name)
+     }
+ }
+ 
++#if CONFIG_MUSE_AVATAR_FACE_SD
++static bool sd_rec_write(const uint8_t *blob, size_t len)
++{
++    const char *mnt = NULL;
++    if (sola_sd_acquire(&mnt) != ESP_OK || !mnt) {
++        return false;
++    }
++    char dirp[48], tmpp[64], finp[64];
++    snprintf(dirp, sizeof(dirp), "%s%s", mnt, FACE_SD_DIR);
++    snprintf(tmpp, sizeof(tmpp), "%s%s", mnt, FACE_SD_TMP);
++    snprintf(finp, sizeof(finp), "%s%s", mnt, FACE_SD_REC);
++    (void)mkdir(dirp, 0775);
++    bool ok = false;
++    FILE *fp = fopen(tmpp, "wb");
++    if (fp) {
++        ok = (fwrite(blob, 1, len, fp) == len && fflush(fp) == 0 && fsync(fileno(fp)) == 0);
++        if (fclose(fp) != 0) ok = false;
++    }
++    if (ok) {
++        (void)unlink(finp);
++        ok = (rename(tmpp, finp) == 0);
++    }
++    if (!ok) {
++        (void)unlink(tmpp);
++    }
++    sola_sd_release();
++    if (ok) {
++        ESP_LOGI(TAG, "stored on microSD: %s (%u bytes)", finp, (unsigned)len);
++    }
++    return ok;
++}
++
++static uint8_t *sd_rec_read(size_t *len)
++{
++    *len = 0;
++    const char *mnt = NULL;
++    if (sola_sd_acquire(&mnt) != ESP_OK || !mnt) {
++        return NULL;
++    }
++    char finp[64];
++    snprintf(finp, sizeof(finp), "%s%s", mnt, FACE_SD_REC);
++    uint8_t *blob = NULL;
++    size_t n = 0;
++    FILE *fp = fopen(finp, "rb");
++    if (fp) {
++        if (fseek(fp, 0, SEEK_END) == 0) {
++            long sz = ftell(fp);
++            if (sz > 0 && (size_t)sz <= sizeof(face_rec_t) + FACE_JPEG_MAX && fseek(fp, 0, SEEK_SET) == 0) {
++                n = (size_t)sz;
++                blob = FACE_MALLOC(n);
++                if (blob && fread(blob, 1, n, fp) != n) {
++                    free(blob);
++                    blob = NULL;
++                }
++            }
++        }
++        fclose(fp);
++    }
++    sola_sd_release();
++    *len = blob ? n : 0;
++    return blob;
++}
++
++static void sd_rec_erase(void)
++{
++    const char *mnt = NULL;
++    if (sola_sd_acquire(&mnt) != ESP_OK || !mnt) {
++        return;
++    }
++    char tmpp[64], finp[64];
++    snprintf(tmpp, sizeof(tmpp), "%s%s", mnt, FACE_SD_TMP);
++    snprintf(finp, sizeof(finp), "%s%s", mnt, FACE_SD_REC);
++    (void)unlink(finp);
++    (void)unlink(tmpp);
++    sola_sd_release();
++}
++
++static void nvs_rec_erase_only(void)
++{
++    nvs_handle_t h;
++    if (nvs_open(FACE_NS, NVS_READWRITE, &h) == ESP_OK) {
++        nvs_erase_key(h, FACE_KEY_REC);
++        nvs_commit(h);
++        nvs_close(h);
++    }
++}
++#endif
++
+ /* The stored record into a new PSRAM buffer; NULL if none. */
+ static uint8_t *rec_read(size_t *len)
+ {
+-    nvs_handle_t h;
+     *len = 0;
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    uint8_t *sd_blob = sd_rec_read(len);
++    if (sd_blob) {
++        return sd_blob;
++    }
++#endif
++    nvs_handle_t h;
+     if (nvs_open(FACE_NS, NVS_READONLY, &h) != ESP_OK) {
+         return NULL;
+     }
+@@ -236,6 +340,12 @@ static uint8_t *rec_read(size_t *len)
+         }
+     }
+     nvs_close(h);
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    if (blob && sd_rec_write(blob, n)) {
++        ESP_LOGI(TAG, "migrated existing NVS avatar (%u bytes) to microSD", (unsigned)n);
++        nvs_rec_erase_only();
++    }
++#endif
+     *len = blob ? n : 0;
+     return blob;
+ }
+@@ -249,6 +359,13 @@ static uint8_t *rec_read(size_t *len)
+ static unsigned s_store_refused FACE_PSRAM_BSS;
+ static bool rec_write(const uint8_t *blob, size_t len)
+ {
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    if (sd_rec_write(blob, len)) {
++        nvs_rec_erase_only();
++        return true;
++    }
++    ESP_LOGW(TAG, "microSD unavailable for avatar write; trying NVS fallback");
++#endif
+     nvs_stats_t st;
+     if (nvs_get_stats(NULL, &st) != ESP_OK) {
+         return false;
+@@ -296,6 +413,9 @@ static bool rec_write(const uint8_t *blob, size_t len)
+ 
+ static void rec_erase(const char *why)
+ {
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    sd_rec_erase();
++#endif
+     nvs_handle_t h;
+     if (nvs_open(FACE_NS, NVS_READWRITE, &h) == ESP_OK) {
+         nvs_erase_key(h, FACE_KEY_REC);
+@@ -371,7 +491,30 @@ static uint16_t *face_render(const uint8_t *jpeg, size_t len, face_size_t size,
+         *why = "out of memory";
+         return NULL;
+     }
+-    face_scrim_rows(h, bands, n, h / 12, dark);   /* the bands fade over ~a twelfth; the edges over a quarter */
++    if (!muse_board->rim_controls) {
++        /* Classic muse_ui face (e.g. Waveshare 1.85C): compact status text only
++         * occupies the very top (~64 px) and page dots the very bottom (~28 px).
++         * Keep the portrait completely clear across the middle of the screen. */
++        memset(dark, 0, (size_t)h);
++        int top_solid = h / 7;       /* ~51 px on 360 px panel */
++        int top_fade  = h / 10;      /* fades cleanly to 0 by ~87 px */
++        int top_max   = 135;         /* ~53% darkness: readable white text, never blacks out eyes */
++        for (int y = 0; y < h && y < top_solid + top_fade; y++) {
++            int d = (y < top_solid) ? top_max
++                                    : (top_max * (top_solid + top_fade - y) / top_fade);
++            dark[y] = (uint8_t)d;
++        }
++        int bot_fade = h / 11;       /* ~32 px at bottom for page dots */
++        int bot_max  = 120;
++        for (int y = h - bot_fade; y < h; y++) {
++            if (y >= 0) {
++                int d = bot_max * (y - (h - bot_fade) + 1) / bot_fade;
++                if (d > dark[y]) dark[y] = (uint8_t)d;
++            }
++        }
++    } else {
++        face_scrim_rows(h, bands, n, h / 12, dark);   /* the bands fade over ~a twelfth; the edges over a quarter */
++    }
+     face_bake(px, w, h, dark, muse_board->round, face_ring_px(w, h), false);
+     free(dark);
+     return px;
+@@ -907,6 +1050,11 @@ static bool face_work_due(bool open, int64_t now)
+     taskENTER_CRITICAL(&s_mux);
+     bool due = atomic_load(&s_forgets) != s_forgets_seen || (!s_loaded && muse_bootguard_is_healthy()) ||
+                (s_loaded && face_sched_due(&s_sched, open, now));
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    if (!due && s_loaded && !s_have && s_pick == FACE_PICK_AVATAR && now >= s_sd_retry_us) {
++        due = true;
++    }
++#endif
+     taskEXIT_CRITICAL(&s_mux);
+     return due;
+ }
+@@ -930,10 +1078,19 @@ static void face_work_once(void)
+             return;
+         }
+         face_boot_load();
++#if CONFIG_MUSE_AVATAR_FACE_SD
++        s_sd_retry_us = now_us() + FACE_SD_RETRY_US;
++#endif
+         taskENTER_CRITICAL(&s_mux);
+         face_sched_now(&s_sched, now_us());   /* the boot's one look, at the session's next open */
+         taskEXIT_CRITICAL(&s_mux);
+     }
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    else if (!s_have && s_pick == FACE_PICK_AVATAR && now_us() >= s_sd_retry_us) {
++        s_sd_retry_us = now_us() + FACE_SD_RETRY_US;
++        face_boot_load();
++    }
++#endif
+     if (atomic_exchange(&s_pick_dirty, false)) {
+         taskENTER_CRITICAL(&s_mux);
+         face_pick_t pick = s_pick;
+@@ -1065,12 +1222,17 @@ void mg_face_start(void)
+     snprintf(s_path, sizeof(s_path), "/fs/raw/" FACE_PATH_FMT, s_node);
+     face_sched_init(&s_sched);
+     s_cap = FACE_JPEG_MAX;
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    ESP_LOGI(TAG, "avatar storage: microSD primary (/sola_sd%s), JPEGs up to %u bytes",
++             FACE_SD_REC, (unsigned)s_cap);
++#else
+     nvs_stats_t st;
+     if (nvs_get_stats(NULL, &st) == ESP_OK) {
+         s_cap = face_nvs_cap((uint32_t)st.total_entries);
+         ESP_LOGI(TAG, "nvs: %u of %u entries free; the face takes JPEGs up to %u bytes", (unsigned)st.free_entries,
+                  (unsigned)st.total_entries, (unsigned)s_cap);
+     }
++#endif
+     s_pick = pick_load();
+     s_size = size_load();
+     name_load(s_name, sizeof(s_name));
+@@ -1124,6 +1286,9 @@ bool mg_face_forget(const char *why)
+     /* The record, the name and the pick go now, on the caller's task (a
+      * reset may restart right after); the screen lets go on the worker. */
+     atomic_fetch_add(&s_forgets, 1);   /* first: a job writing now sees it (face_forgot) */
++#if CONFIG_MUSE_AVATAR_FACE_SD
++    sd_rec_erase();
++#endif
+     bool erased = config_erase_face();
+     ESP_LOGI(TAG, "picture and name %s (%s)", erased ? "erased" : "NOT erased", why ? why : "forget");
+     face_kick();   /* the screen lets go now (or at the next tick) */
+diff --git a/esp32/main/mg_face_core.h b/esp32/main/mg_face_core.h
+index 60d1048c37a8af161e0aa9b6093ae316bc0e4daf..3ecc107351018fb72aff08e9da7f43d931407c76 100644
+--- a/esp32/main/mg_face_core.h
++++ b/esp32/main/mg_face_core.h
+@@ -38,6 +38,11 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#if defined(__has_include)
++#if __has_include("sdkconfig.h")
++#include "sdkconfig.h"
++#endif
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -50,7 +55,11 @@ typedef struct cJSON cJSON;
+ #define FACE_NODE_MAX     64
+ /* What the gadget takes: the record (header + JPEG) must fit
+  * NVS beside the old one while it's replaced. */
++#if defined(CONFIG_MUSE_AVATAR_FACE_SD) && CONFIG_MUSE_AVATAR_FACE_SD
++#define FACE_JPEG_MAX     131072
++#else
+ #define FACE_JPEG_MAX     40960
++#endif
+ #define FACE_ETAG_MAX     96
+ #define FACE_NAME_MAX     48      /* bytes, UTF-8, the label's whole */
+ #define FACE_NAME_DEFAULT "My Muse"
 diff --git a/esp32/main/muse_glue.c b/esp32/main/muse_glue.c
-index 1b75bc0246121f8f35a2372b7aa252d790c83502..be419384c2aa9bc7b109ad079dea5d9f3eae8a1b 100644
+index 1b75bc0246121f8f35a2372b7aa252d790c83502..3f4c2028a6de1b30f9f62df2caacfc5a0b81fd81 100644
 --- a/esp32/main/muse_glue.c
 +++ b/esp32/main/muse_glue.c
-@@ -49,6 +49,14 @@
+@@ -49,6 +49,15 @@
  #if CONFIG_GADGET_SDK_TOKEN_CONSOLE
  #include "sdk_token_console.h"
  #endif
@@ -546,6 +1710,7 @@ index 1b75bc0246121f8f35a2372b7aa252d790c83502..be419384c2aa9bc7b109ad079dea5d9f
 +#include "sola_ble_probe.h"
 +#include "sola_mi_ble.h"
 +#include "sola_hr_log.h"
++#include "sola_sd.h"
 +#if CONFIG_MUSE_ENABLED
 +#include "sola_audio_cmd.h"
 +#endif
@@ -553,7 +1718,7 @@ index 1b75bc0246121f8f35a2372b7aa252d790c83502..be419384c2aa9bc7b109ad079dea5d9f
  #include "session_image.h"
  #include "mg_face.h"
  #include "muse_clock.h"
-@@ -1057,6 +1065,22 @@ static bool glue_console_command(const char *line) {
+@@ -1057,6 +1066,25 @@ static bool glue_console_command(const char *line) {
      if (mg_face_console(line)) {
          return true;
      }
@@ -566,6 +1731,9 @@ index 1b75bc0246121f8f35a2372b7aa252d790c83502..be419384c2aa9bc7b109ad079dea5d9f
 +        return true;
 +    }
 +    if (sola_hr_log_console(line)) {
++        return true;
++    }
++    if (sola_sd_console(line)) {
 +        return true;
 +    }
 +#if CONFIG_MUSE_ENABLED
